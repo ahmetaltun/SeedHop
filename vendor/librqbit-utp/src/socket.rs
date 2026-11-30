@@ -342,14 +342,57 @@ pub(crate) struct Dispatcher<T: Transport, E: UtpEnvironment> {
     next_connection_id: SeqNr,
 }
 
+fn is_transient_udp_recv_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::WouldBlock
+        | ErrorKind::Interrupted
+        | ErrorKind::ConnectionReset
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionAborted
+        | ErrorKind::TimedOut
+        | ErrorKind::AddrNotAvailable
+        | ErrorKind::PermissionDenied
+        | ErrorKind::OutOfMemory => true,
+        _ => {
+            #[cfg(unix)]
+            {
+                matches!(
+                    error.raw_os_error(),
+                    Some(
+                        libc::ENETDOWN
+                            | libc::ENETUNREACH
+                            | libc::EHOSTDOWN
+                            | libc::EHOSTUNREACH
+                            | libc::ENETRESET
+                            | libc::ENOBUFS
+                            | libc::EADDRNOTAVAIL
+                    )
+                )
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
+    }
+}
+
 impl<T: Transport, E: UtpEnvironment> Dispatcher<T, E> {
     pub(crate) async fn run_forever(mut self) -> crate::Result<()> {
         let mut read_buf = [0u8; 16384];
 
         loop {
-            if let Err(e) = self.run_once(&mut read_buf).await {
-                warn!("error running dispatcher: {e:#}");
-                return Err(e);
+            match self.run_once(&mut read_buf).await {
+                Ok(()) => {}
+                Err(Error::Recv(ref e)) if is_transient_udp_recv_error(e) => {
+                    warn!("transient UDP receive error in uTP dispatcher: {e:#}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    warn!("error running dispatcher: {e:#}");
+                    return Err(e);
+                }
             }
         }
     }

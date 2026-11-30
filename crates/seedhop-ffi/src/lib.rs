@@ -224,6 +224,7 @@ fn recovery_notice(notice: &seedhop_core::StorageRecovery) -> UserNotice {
         match notice.active_location.as_str() {
             "new" => "recovery.new",
             "original" => "recovery.original",
+            "removed" => "storage.failed",
             _ => "recovery.unknown",
         },
         Some(notice.message.clone()),
@@ -302,10 +303,15 @@ pub struct MetadataPreview {
     pub torrent_bytes: Vec<u8>,
 }
 
+struct BridgeState {
+    core: Option<Arc<Engine>>,
+    runtime: Option<Arc<tokio::runtime::Runtime>>,
+    stopping: bool,
+}
+
 #[derive(uniffi::Object)]
 pub struct EngineBridge {
-    core: Mutex<Option<Arc<Engine>>>,
-    runtime: Mutex<Option<Arc<tokio::runtime::Runtime>>>,
+    state: Mutex<BridgeState>,
 }
 
 impl EngineBridge {
@@ -315,7 +321,7 @@ impl EngineBridge {
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .worker_threads(2)
+                .worker_threads(4)
                 .build()
                 .map_err(error)?,
         );
@@ -325,22 +331,25 @@ impl EngineBridge {
             .map_err(error)?
             .map_err(error)?;
         Ok(Arc::new(Self {
-            core: Mutex::new(Some(core)),
-            runtime: Mutex::new(Some(runtime)),
+            state: Mutex::new(BridgeState {
+                core: Some(core),
+                runtime: Some(runtime),
+                stopping: false,
+            }),
         }))
     }
 
     fn handles(&self) -> Result<(Arc<Engine>, Arc<tokio::runtime::Runtime>), BridgeError> {
-        let core = self
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopping {
+            return Err(error(seedhop_core::CoreError::Stopping));
+        }
+        let core = guard
             .core
-            .lock()
-            .unwrap()
             .clone()
             .ok_or_else(|| error("The engine has stopped."))?;
-        let rt = self
+        let rt = guard
             .runtime
-            .lock()
-            .unwrap()
             .clone()
             .ok_or_else(|| error("The engine has stopped."))?;
         Ok((core, rt))
@@ -366,6 +375,27 @@ impl EngineBridge {
             listen_port: 0,
         };
         Self::launch(Engine::open(config))
+    }
+
+    #[uniffi::constructor]
+    pub fn new_with_unavailable_folders(
+        state_directory: String,
+        download_directory: String,
+        discovery: bool,
+        allow_local_network: bool,
+        unavailable_folders: Vec<String>,
+    ) -> Result<Arc<Self>, BridgeError> {
+        let config = EngineConfig {
+            state_directory,
+            download_directory,
+            allow_network_discovery: discovery,
+            allow_local_network,
+            listen_port: 0,
+        };
+        Self::launch(Engine::open_with_unavailable_folders(
+            config,
+            unavailable_folders,
+        ))
     }
 
     #[uniffi::constructor]
@@ -422,7 +452,7 @@ impl EngineBridge {
         .map_err(error)?;
         for (record, torrent) in value["torrents"]
             .as_array_mut()
-            .unwrap()
+            .ok_or_else(|| error("Invalid snapshot format."))?
             .iter_mut()
             .zip(&snapshot.torrents)
         {
@@ -670,12 +700,25 @@ impl EngineBridge {
             .map_err(error)
     }
     pub fn shutdown(&self) -> Result<(), BridgeError> {
-        let (core, rt) = self.handles()?;
+        let (core, rt) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stopping {
+                return Err(error(seedhop_core::CoreError::Stopping));
+            }
+            guard.stopping = true;
+            let core = guard
+                .core
+                .clone()
+                .ok_or_else(|| error("The engine has stopped."))?;
+            let rt = guard
+                .runtime
+                .take()
+                .ok_or_else(|| error("The engine has stopped."))?;
+            (core, rt)
+        };
         rt.block_on(core.shutdown()).map_err(error)?;
-        self.core.lock().unwrap().take();
-        self.runtime.lock().unwrap().take();
-        // Each operation owns a runtime reference; retain the lease until those
-        // references have drained, then synchronously tear down every reactor task.
+        // Each operation owns a runtime reference; retain the core and its lease
+        // until those references have drained and runtime destruction completes.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while Arc::strong_count(&rt) > 1 {
             if std::time::Instant::now() >= deadline {
@@ -687,6 +730,13 @@ impl EngineBridge {
         // Runtime::drop waits for blocking disk work; no timeout that could release
         // ownership while another thread still has a writable descriptor.
         drop(runtime);
+        let taken = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .core
+            .take();
+        drop(taken);
         drop(core);
         Ok(())
     }
@@ -858,6 +908,51 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn new_with_unavailable_folders_isolates_and_shutdown_rejects_concurrent() {
+        let state = tempfile::tempdir().unwrap();
+        let downloads = tempfile::tempdir().unwrap();
+        let revoked = downloads.path().join("revoked");
+        std::fs::create_dir(&revoked).unwrap();
+        let bridge = super::EngineBridge::new_with_unavailable_folders(
+            state.path().to_string_lossy().into_owned(),
+            downloads.path().to_string_lossy().into_owned(),
+            false,
+            true,
+            Vec::new(),
+        )
+        .unwrap();
+        let id = bridge
+            .add(
+                seedhop_core::adapter::create_fixture("isolated.bin", b"hello"),
+                revoked.to_string_lossy().into_owned(),
+                vec![0],
+                true,
+                false,
+            )
+            .unwrap();
+        bridge.shutdown().unwrap();
+        assert!(matches!(
+            bridge.shutdown(),
+            Err(super::BridgeError::Operation { notice, .. }) if notice.code == "engine.stopping"
+        ));
+        drop(bridge);
+
+        let reopened = super::EngineBridge::new_with_unavailable_folders(
+            state.path().to_string_lossy().into_owned(),
+            downloads.path().to_string_lossy().into_owned(),
+            false,
+            true,
+            vec![revoked.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        let snap = reopened.snapshot().unwrap();
+        assert_eq!(snap.torrents.len(), 1);
+        assert_eq!(snap.torrents[0].id, id);
+        assert_eq!(snap.torrents[0].state, "error");
+        reopened.shutdown().unwrap();
     }
 }
 

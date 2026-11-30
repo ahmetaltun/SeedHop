@@ -2114,11 +2114,18 @@ async fn mismatched_saved_full_identity_is_rejected_without_overwriting_state() 
         .unwrap()["info_hash_v2"] = "00".repeat(32).into();
     let bytes = serde_json::to_vec(&saved).unwrap();
     std::fs::write(&path, &bytes).unwrap();
-    assert!(matches!(
-        Engine::open(cfg).await,
-        Err(CoreError::CorruptState(_))
-    ));
+    let engine = Engine::open(cfg).await.unwrap();
+    let snap = engine.snapshot().unwrap();
+    assert_eq!(snap.torrents.len(), 1);
+    assert_eq!(snap.torrents[0].state, "error");
+    assert!(
+        snap.torrents[0]
+            .error
+            .as_deref()
+            .is_some_and(|message| message.contains("differs"))
+    );
     assert_eq!(std::fs::read(path).unwrap(), bytes);
+    engine.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2933,12 +2940,18 @@ async fn v2_and_hybrid_missing_destination_preserve_state_and_recover() {
         drop(engine);
         let mut cfg = cfg;
         cfg.download_directory = root.path().to_string_lossy().into();
-        assert!(matches!(
-            seedhop_core::Engine::open(cfg.clone()).await,
-            Err(CoreError::Storage(_))
-        ));
-        assert_eq!(std::fs::read(&session_path).unwrap(), saved);
+        let isolated = seedhop_core::Engine::open(cfg.clone()).await.unwrap();
+        let isolated_snap = isolated.snapshot().unwrap();
+        assert_eq!(isolated_snap.torrents.len(), 1);
+        assert_eq!(isolated_snap.torrents[0].state, "error");
+        assert!(isolated_snap.torrents[0].paused_intent);
+        let saved_json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let current_json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&session_path).unwrap()).unwrap();
+        assert_eq!(current_json, saved_json);
         assert!(!drive.exists());
+        isolated.shutdown().await.unwrap();
+        drop(isolated);
         std::fs::rename(&disconnected, &drive).unwrap();
         let engine = seedhop_core::Engine::open(cfg).await.unwrap();
         support::wait_for(&engine, |t| t.state == "paused").await;

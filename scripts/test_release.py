@@ -204,6 +204,18 @@ class ReleaseTests(unittest.TestCase):
                 with self.subTest(source=source), self.assertRaises(ValueError):
                     release.validate_appcast(path, archive, "v0.1.0", "2")
 
+    def test_unrelated_tag_rejected_without_signing_credentials(self):
+        clean_env = {k: v for k, v in os.environ.items() if k not in release.SECRETS}
+        with patch.dict(os.environ, clean_env, clear=True), \
+             patch.object(build, "workspace_version", return_value="0.1.4"), \
+             patch.object(release, "run", side_effect=[
+                 b"deadbeef" * 5 + b"\n",
+                 b"deadbeef" * 5 + b"\n",
+                 subprocess.CalledProcessError(1, "git"),
+             ]):
+            with self.assertRaisesRegex(ValueError, "master"):
+                release.preflight("v0.1.4", "2")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -94,7 +94,7 @@ SeedHop uses the following resolved Rust packages. Upstream source and license f
 | find-msvc-tools | 0.1.15 | MIT OR Apache-2.0 |
 | flate2 | 1.1.10 | MIT OR Apache-2.0 |
 | foldhash | 0.2.0 | Zlib |
-| form_urlencoded | 1.2.2 | MIT OR Apache-2.0 |
+| form_urlencoded | 1.2.3 | MIT OR Apache-2.0 |
 | fs-err | 3.3.2 | MIT OR Apache-2.0 |
 | fs_extra | 1.3.0 | MIT |
 | funty | 2.0.0 | MIT |
@@ -353,7 +353,7 @@ SeedHop uses the following resolved Rust packages. Upstream source and license f
 | uniffi_udl | 0.32.2 | MPL-2.0 |
 | untrusted | 0.7.1 | ISC |
 | untrusted | 0.9.0 | ISC |
-| url | 2.5.8 | MIT OR Apache-2.0 |
+| url | 2.5.9 | MIT OR Apache-2.0 |
 | urlencoding | 2.1.3 | MIT |
 | utf8_iter | 1.0.4 | Apache-2.0 OR MIT |
 | uuid | 1.29.0 | Apache-2.0 OR MIT |

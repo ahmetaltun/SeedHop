@@ -126,6 +126,8 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     let designPreview: Bool
     let isPrivate: Bool
     let client: any EngineTransport
+    private let waitForHelperExit: (Int32) async throws -> Void
+    private var exitingHelper: Int32?
     // Derived from the current snapshot, never a second source of transfer state.
     private var torrentIndices: [String:Int] = [:]
     private(set) var torrentGeneration: UInt64 = 0
@@ -139,10 +141,12 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     // Notification bookkeeping lasts only as long as this app and active library.
     private var notifiedCompletions: Set<String> = []
 
-    init(designPreview: Bool = false, client: (any EngineTransport)? = nil, isPrivate: Bool = false) {
+    init(designPreview: Bool = false, client: (any EngineTransport)? = nil, isPrivate: Bool = false,
+         waitForHelperExit: @escaping (Int32) async throws -> Void = LibraryStore.waitForEngineExit) {
         self.designPreview = designPreview
         self.isPrivate = isPrivate
         self.client = client ?? EngineClient(privateSession:isPrivate)
+        self.waitForHelperExit = waitForHelperExit
         if designPreview { peerEncryption = .allow; savedPeerEncryption = .allow; torrents = PreviewFixtures.torrents; reindexTorrents(); selection = [torrents[0].id]; details = PreviewFixtures.diagnostics(torrents[0],section:"general"); history[torrents[0].id] = PreviewFixtures.trafficHistory(); connected = true; return }
         self.client.onInterruption = { [weak self] in
             guard let self else { return }
@@ -327,10 +331,28 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
     var canSaveEncryption: Bool { canChangeTransfers && !savingEncryption && savedPeerEncryption != nil }
     var canRestartForEncryption: Bool { connected && !switching && !designPreview && !hasFileOperation && encryptionRestartPending && !savingEncryption && !savingSchedule && !savingBandwidth && busyTransfers.isEmpty && !savingQueue && !showImport }
     var connectionPortDescription: String { !connected ? String(localized:"Unavailable while disconnected",bundle:AppLocalization.shared.bundle,locale:AppLocalization.shared.locale) : listenPort == 0 ? String(localized:"No listening port reported",bundle:AppLocalization.shared.bundle,locale:AppLocalization.shared.locale) : String(listenPort) }
+    private func sendNetworkRequest(_ request: EngineRequest) async throws -> EngineReply {
+        if hasEngineConnection { return try await client.send(request) }
+        try await confirmHelperExit()
+        guard client is EngineClient else { return try await client.send(request) }
+        let service = SMAppService.agent(plistName:SeedHopIdentity.agentPlist)
+        let useBackground = backgroundEnabled && service.status == .enabled
+        let offline = EngineClient()
+        try offline.connect(background:useBackground)
+        defer { offline.invalidate() }
+        let reply = try await offline.send(request)
+        if !useBackground, let shutdownReply = try? await offline.send(EngineRequest(command:"shutdown")),
+           let pid = shutdownReply.stoppedProcessID {
+            exitingHelper = pid
+            offline.invalidate()
+            try? await confirmHelperExit()
+        }
+        return reply
+    }
     func refreshNetworkInfo() async {
         guard !designPreview, !switching else { return }
         do {
-            let next = try await client.send(EngineRequest(command:"networkInfo")).networkInfo
+            let next = try await sendNetworkRequest(EngineRequest(command:"networkInfo")).networkInfo
             if networkInfo != next { networkInfo = next }
             if let info = networkInfo {
                 let blocked = info.blocked && (info.active != nil || info.saved == nil || info.saved?.interface != nil)
@@ -345,14 +367,17 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
             defer { savingNetwork = false }
             do {
                 var request = EngineRequest(command:"networkPolicy"); request.networkPolicy = policy
-                networkInfo = try await client.send(request).networkInfo
-                networkBlocked = networkInfo?.blocked ?? true
+                networkInfo = try await sendNetworkRequest(request).networkInfo
+                if let info = networkInfo {
+                    networkBlocked = info.blocked && (info.active != nil || info.saved == nil || info.saved?.interface != nil)
+                } else {
+                    networkBlocked = true
+                }
                 if connected { restartForEncryption() }
-                else { await start() }
+                else { snapshotError = nil; await start() }
             } catch {
                 self.error = error.localizedDescription
                 await refreshNetworkInfo()
-                if let info = networkInfo { networkBlocked = info.blocked }
             }
         }
     }
@@ -376,8 +401,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
             defer { switching = false; beginPolling() }
             do {
                 // No explicitStop: shutdown persists each transfer's existing pause intent.
-                _ = try await client.send(EngineRequest(command:"shutdown"))
-                client.invalidate(); connected = false
+                try await stopCurrentEngine()
                 apply(try await reconnectAfterHandoff(background:background)); connected = true
                 var login = EngineRequest(command:"login"); login.resumeAtLogin = loginAtRestart
                 _ = try await client.send(login)
@@ -406,6 +430,8 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
             return
         }
         connecting = true; defer { connecting = false }
+        do { try await confirmHelperExit() }
+        catch { self.error = error.localizedDescription; return }
         snapshotRequest = nil
         snapshotError = nil
         if UserDefaults.standard.bool(forKey:"updateRestoreBackground") {
@@ -488,11 +514,8 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         guard canPrepareForUpdate else { throw EngineMessage(code:"host.requests_busy") }
         switching = true
         defer { switching = false }
-        let reply = try await client.send(EngineRequest(command:"shutdown"))
-        guard let pid = reply.stoppedProcessID else { throw EngineMessage(code:"host.stopping") }
-        client.invalidate(); connected = false
+        try await stopCurrentEngine()
         polling?.cancel(); reconnect?.cancel()
-        try await Self.waitForEngineExit(pid)
     }
     #endif
     private func beginPolling() {
@@ -1091,7 +1114,8 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
                 if service.status == .notRegistered || service.status == .notFound { try service.register() }
                 guard service.status == .enabled else { throw UserFacingError(message:String(localized:"Allow SeedHop in System Settings → General → Login Items & Extensions, then try again.",bundle:AppLocalization.shared.bundle,locale:AppLocalization.shared.locale)) }
             }
-            _ = try await client.send(EngineRequest(command:"shutdown")); stoppedCurrent = true; client.invalidate(); connected = false
+            try await stopCurrentEngine()
+            stoppedCurrent = true
             if !enabled && service.status != .notRegistered { try await service.unregister() }
             apply(try await reconnectAfterHandoff(background:enabled))
             backgroundEnabled = enabled; connected = true
@@ -1102,7 +1126,6 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
             _ = try await client.send(login)
         } catch {
             self.error = error.localizedDescription
-            // Registration denial must not disrupt a working foreground engine.
             guard stoppedCurrent else { return }
             // Stop the agent before foreground fallback. The OS lock remains authoritative.
             if service.status == .enabled { try? await service.unregister() }
@@ -1129,9 +1152,9 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         catch { self.error = error.localizedDescription }
     }
     var canPrepareForUpdate: Bool {
-        !designPreview && connected && !switching && !connecting && !hasFileOperation &&
+        !designPreview && !switching && !connecting && !hasFileOperation &&
         !showImport && !savingEncryption && !savingSchedule && !savingBandwidth &&
-        !savingQueue && busyTransfers.isEmpty
+        !savingNetwork && !savingStatisticsRetention && !clearingActivity && !savingQueue && busyTransfers.isEmpty
     }
     static func waitForEngineExit(_ pid: Int32) async throws {
         guard pid > 1, pid != ProcessInfo.processInfo.processIdentifier else {
@@ -1143,12 +1166,32 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         }
         throw UserFacingError(message:String(localized:"The engine could not stop for the update. Try again.",bundle:AppLocalization.shared.bundle,locale:AppLocalization.shared.locale))
     }
+    private func confirmHelperExit(using wait: ((Int32) async throws -> Void)? = nil) async throws {
+        guard let pid = exitingHelper else { return }
+        try await (wait ?? waitForHelperExit)(pid)
+        if exitingHelper == pid { exitingHelper = nil }
+    }
+
+    private func stopCurrentEngine(explicitStop: Bool = false, waitForExit: ((Int32) async throws -> Void)? = nil) async throws {
+        var request = EngineRequest(command:"shutdown")
+        if explicitStop { request.explicitStop = true }
+        do {
+            let reply = try await client.send(request)
+            guard let pid = reply.stoppedProcessID else { throw EngineMessage(code:"host.stopping") }
+            exitingHelper = pid
+            client.invalidate(); connected = false; snapshotRequest = nil; snapshotError = nil
+            try await confirmHelperExit(using:waitForExit)
+        } catch let exiting as HelperExitingError {
+            exitingHelper = exiting.processID
+            client.invalidate(); connected = false; snapshotRequest = nil; snapshotError = nil
+            try? await confirmHelperExit(using:waitForExit)
+            throw exiting.message
+        }
+    }
+
     func prepareForUpdate(
-        unregisterAgent: () async throws -> Void = {
-            let service = SMAppService.agent(plistName:SeedHopIdentity.agentPlist)
-            if service.status != .notRegistered && service.status != .notFound { try await service.unregister() }
-        },
-        waitForExit: (Int32) async throws -> Void = LibraryStore.waitForEngineExit
+        unregisterAgent: (() async throws -> Void)? = nil,
+        waitForExit: ((Int32) async throws -> Void)? = nil
     ) async -> Bool {
         if updatePrepared { return true }
         guard canPrepareForUpdate else {
@@ -1157,20 +1200,31 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         }
         switching = true; polling?.cancel(); reconnect?.cancel()
         do {
-            // A normal shutdown preserves paused intent; explicitStop would pause all transfers.
-            let reply = try await client.send(EngineRequest(command:"shutdown"))
-            guard let pid = reply.stoppedProcessID else {
-                throw UserFacingError(message:String(localized:"The engine could not stop for the update. Try again.",bundle:AppLocalization.shared.bundle,locale:AppLocalization.shared.locale))
+            try await confirmHelperExit(using:waitForExit)
+            let service = SMAppService.agent(plistName:SeedHopIdentity.agentPlist)
+            var stoppedBackground = backgroundEnabled
+            if !hasEngineConnection {
+                // Shutdown is valid before a library has opened, including on first launch.
+                stoppedBackground = backgroundEnabled && service.status == .enabled
+                try client.connect(background:stoppedBackground)
             }
-            client.invalidate(); connected = false
-            try await waitForExit(pid)
+            // A normal shutdown preserves paused intent; explicitStop would pause all transfers.
+            try await stopCurrentEngine(waitForExit:waitForExit)
             if backgroundEnabled {
                 UserDefaults.standard.set(true,forKey:"updateRestoreBackground")
                 UserDefaults.standard.synchronize()
             }
             // Successful shutdown exits with status zero, so KeepAlive does not respawn it.
             // Unregister before replacement to prevent a login or launchd restart of old code.
-            try await unregisterAgent()
+            if let unregisterAgent {
+                try await unregisterAgent()
+            } else if service.status != .notRegistered && service.status != .notFound {
+                if !stoppedBackground && service.status == .enabled {
+                    try client.connect(background:true)
+                    try await stopCurrentEngine(waitForExit:waitForExit)
+                }
+                try await service.unregister()
+            }
             updatePrepared = true
             return true
         } catch {
@@ -1189,7 +1243,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable {
         polling?.cancel(); reconnect?.cancel()
         if !hasEngineConnection || designPreview { return true }
         if backgroundEnabled && !stopEverything { client.invalidate(); return true }
-        do { var r = EngineRequest(command:"shutdown"); r.explicitStop = stopEverything; _ = try await client.send(r); client.invalidate(); return true }
+        do { try await stopCurrentEngine(explicitStop:stopEverything); return true }
         catch { self.error = error.localizedDescription; beginPolling(); return false }
     }
     func openFiles() {

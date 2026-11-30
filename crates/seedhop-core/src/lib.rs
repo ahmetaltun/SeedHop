@@ -16,6 +16,7 @@ mod layout_journal;
 mod management;
 mod model;
 mod reannounce;
+mod restore;
 pub use reannounce::ReannounceSummary;
 mod scheduling;
 pub use scheduling::{ScheduleConfig, ScheduleRule};
@@ -40,6 +41,7 @@ pub const PROTOCOL_VERSION: u32 = 11;
 
 /// Owns library state. The FFI host retains this lease until its runtime has stopped.
 pub struct Engine {
+    unavailable: Mutex<std::collections::BTreeMap<usize, restore::SavedTransfer>>,
     accounting: Mutex<diagnostics::Accounting>,
     statistics_warning: Mutex<Option<String>>,
     session: Arc<Session>,
@@ -62,6 +64,7 @@ pub struct Engine {
 }
 
 struct EngineBootstrap {
+    restore: Vec<restore::SavedTransfer>,
     state: state_backend::StateBackend,
     connection_settings: connection_settings::ConnectionSettings,
     accounting: diagnostics::Accounting,
@@ -96,6 +99,7 @@ fn session_options(
             .map(|ip| std::net::SocketAddr::new(ip, 53)),
         peer_encryption,
         restore_queued,
+        defer_restore: persistence.is_some(),
         ratelimits: librqbit::limits::LimitsConfig {
             download_bps: NonZeroU32::new(startup_limits[0]),
             upload_bps: NonZeroU32::new(startup_limits[1]),
@@ -116,26 +120,34 @@ fn session_options(
             ..Default::default()
         }),
         persistence,
-        client_name_and_version: Some("SeedHop/0.1.0".into()),
+        client_name_and_version: Some(concat!("SeedHop/", env!("CARGO_PKG_VERSION")).into()),
         ..Default::default()
     }
 }
 
 impl Engine {
     pub async fn open(config: EngineConfig) -> Result<Arc<Self>> {
-        Self::open_with_policy_override(config, None).await
+        Self::open_with_unavailable_folders(config, Vec::new()).await
     }
 
     pub async fn open_with_peer_encryption(
         config: EngineConfig,
         peer_encryption: librqbit::EncryptionPolicy,
     ) -> Result<Arc<Self>> {
-        Self::open_with_policy_override(config, Some(peer_encryption)).await
+        Self::open_with_policy_override(config, Some(peer_encryption), Vec::new()).await
+    }
+
+    pub async fn open_with_unavailable_folders(
+        config: EngineConfig,
+        folders: Vec<String>,
+    ) -> Result<Arc<Self>> {
+        Self::open_with_policy_override(config, None, folders).await
     }
 
     async fn open_with_policy_override(
         config: EngineConfig,
         override_policy: Option<librqbit::EncryptionPolicy>,
+        unavailable_folders: Vec<String>,
     ) -> Result<Arc<Self>> {
         let dir = PathBuf::from(&config.state_directory);
         let lease = storage::LibraryLease::acquire(&dir)?;
@@ -153,118 +165,21 @@ impl Engine {
         network_policy.check_available()?;
         let peer_encryption = override_policy.unwrap_or(connection_settings.peer_encryption);
         let downloads = PathBuf::from(&config.download_directory);
-        storage::validate_destination(&downloads, &[])?;
+        if !downloads.is_absolute() {
+            return Err(CoreError::InvalidInput(
+                "Choose an absolute download folder.".into(),
+            ));
+        }
         let session_dir = dir.join("session");
         storage::private_directory(&session_dir)?;
         // Preserve unreadable state in place. Never overwrite it with an empty session.
-        let session_path = session_dir.join("session.json");
-        // Resolve interrupted layouts while the lease is exclusive and before
-        // Session restoration can open files or resume any peer writes.
         let storage_recovery = tokio::task::spawn_blocking({
             let dir = dir.clone();
             move || layout_journal::recover(&dir)
         })
         .await
         .map_err(adapter::engine_error)?;
-        layout_journal::ensure_active_root(&dir)?;
-        if session_path.exists() {
-            let data = std::fs::read(&session_path).map_err(storage::io_error)?;
-            let value: serde_json::Value = serde_json::from_slice(&data)
-                .map_err(|e| CoreError::CorruptState(e.to_string()))?;
-            if !value.get("torrents").is_some_and(|t| t.is_object()) {
-                return Err(CoreError::CorruptState("Invalid session database".into()));
-            }
-            // Revalidate saved paths before a session has a chance to resume disk I/O.
-            if let Some(torrents) = value["torrents"].as_object() {
-                for saved in torrents.values() {
-                    let folder = saved["output_folder"]
-                        .as_str()
-                        .ok_or_else(|| CoreError::CorruptState("Missing destination".into()))?;
-                    if !Path::new(folder).is_dir() {
-                        return Err(CoreError::Storage(format!(
-                            "The saved destination is unavailable: {folder}. Reconnect the drive and retry."
-                        )));
-                    }
-                    let hash = saved["info_hash"].as_str().unwrap_or_default();
-                    let metadata = session_dir.join(format!("{hash}.torrent"));
-                    if let Ok(bytes) = std::fs::read(metadata) {
-                        let preview = adapter::preview(bytes)?;
-                        if let Some(expected) = saved["info_hash_v2"].as_str()
-                            && expected != preview.id
-                        {
-                            return Err(CoreError::CorruptState(
-                                "Saved v2 identity does not match torrent metadata.".into(),
-                            ));
-                        }
-                        let mut paths: Vec<_> =
-                            preview.files.iter().map(|f| f.name.clone()).collect();
-                        if saved["info_hash_v2"].is_string() {
-                            let version = match saved.get("file_name_mapping_version") {
-                                None => 0,
-                                Some(value) => value.as_u64().ok_or_else(|| {
-                                    CoreError::CorruptState(
-                                        "Invalid filename mapping version".into(),
-                                    )
-                                })?,
-                            };
-                            match version {
-                                0 => {
-                                    paths =
-                                        v2::Metainfo::legacy_storage_paths(&preview.torrent_bytes)
-                                            .map_err(|e| CoreError::CorruptState(e.to_string()))?
-                                            .ok_or_else(|| {
-                                                CoreError::CorruptState(
-                                                    "Saved v2 layout is missing".into(),
-                                                )
-                                            })?
-                                            .into_iter()
-                                            .map(|parts| parts.join("/"))
-                                            .collect()
-                                }
-                                1 => {
-                                    let names =
-                                        saved["file_names"].as_object().ok_or_else(|| {
-                                            CoreError::CorruptState(
-                                                "Saved filename map is missing".into(),
-                                            )
-                                        })?;
-                                    if names.len() != paths.len()
-                                        || !(0..paths.len())
-                                            .all(|i| names.contains_key(&i.to_string()))
-                                    {
-                                        return Err(CoreError::CorruptState(
-                                            "Saved filename map is incomplete".into(),
-                                        ));
-                                    }
-                                }
-                                _ => {
-                                    return Err(CoreError::CorruptState(
-                                        "Saved filename mapping version is unsupported".into(),
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some(names) = saved["file_names"].as_object() {
-                            for (index, name) in names {
-                                let index: usize = index.parse().map_err(|_| {
-                                    CoreError::CorruptState("Invalid renamed file index".into())
-                                })?;
-                                let path = paths.get_mut(index).ok_or_else(|| {
-                                    CoreError::CorruptState("Invalid renamed file index".into())
-                                })?;
-                                *path = name
-                                    .as_str()
-                                    .ok_or_else(|| {
-                                        CoreError::CorruptState("Invalid renamed file path".into())
-                                    })?
-                                    .into();
-                            }
-                        }
-                        storage::validate_destination(Path::new(folder), &paths)?;
-                    }
-                }
-            }
-        }
+        let restore = restore::load(&session_dir, &unavailable_folders)?;
         let limits_path = dir.join("limits.json");
         let queue = management::QueueConfig::load(&dir)?;
         let accounting = diagnostics::Accounting::load(&dir)?;
@@ -301,6 +216,7 @@ impl Engine {
             peer_encryption,
             options,
             EngineBootstrap {
+                restore,
                 state: state_backend::StateBackend::Library {
                     directory: dir,
                     lease,
@@ -345,6 +261,7 @@ impl Engine {
             config.peer_encryption,
             options,
             EngineBootstrap {
+                restore: Vec::new(),
                 state: state_backend::StateBackend::Memory { payloads },
                 connection_settings,
                 accounting: diagnostics::Accounting::memory_only(),
@@ -366,6 +283,7 @@ impl Engine {
         bootstrap: EngineBootstrap,
     ) -> Result<Arc<Self>> {
         let EngineBootstrap {
+            restore,
             state,
             connection_settings,
             accounting,
@@ -375,7 +293,7 @@ impl Engine {
             limits,
             storage_recovery,
         } = bootstrap;
-        let downloads = downloads.canonicalize().map_err(storage::io_error)?;
+
         network_policy.check_available()?;
         let session = Session::new_with_opts(downloads.clone(), options)
             .await
@@ -387,6 +305,7 @@ impl Engine {
                 }
             })?;
         let engine = Arc::new(Self {
+            unavailable: Mutex::new(Default::default()),
             accounting: Mutex::new(accounting),
             statistics_warning: Mutex::new(None),
             session,
@@ -412,12 +331,28 @@ impl Engine {
                 active: None,
             }),
         });
+        for mut saved in restore {
+            let result = match saved.error.take() {
+                Some(reason) => Err(CoreError::Storage(reason)),
+                None => engine.restore_entry(&saved).await,
+            };
+            if let Err(error) = result {
+                saved.error = Some(error.to_string());
+                engine
+                    .unavailable
+                    .lock()
+                    .unwrap()
+                    .insert(saved.number, saved);
+            }
+        }
         engine.reconcile_schedule();
         let scheduling_enabled = engine.scheduling.lock().unwrap().config.enabled;
         if scheduling_enabled {
             // Restored transfers remain queued on failure. Keep the lease and
             // expose a retryable warning instead of abandoning a live session.
             let _ = engine.apply_scheduling().await;
+        } else {
+            let _ = engine.reconcile_queue().await;
         }
         let weak = Arc::downgrade(&engine);
         tokio::spawn(async move {
@@ -486,6 +421,13 @@ impl Engine {
             })
             .collect::<Vec<_>>()
         });
+        torrents.extend(
+            self.unavailable
+                .lock()
+                .unwrap()
+                .values()
+                .map(restore::SavedTransfer::record),
+        );
         torrents.sort_by_cached_key(|a| a.name.to_lowercase());
         let accounting = self.accounting.lock().unwrap();
         let queue = self.queue.lock().unwrap();
@@ -671,20 +613,7 @@ impl Engine {
         selected: Vec<u32>,
         options: TorrentAddOptions,
     ) -> Result<String> {
-        if self.is_private() {
-            return self
-                .add_with_options(bytes, destination, selected, options)
-                .await;
-        }
-        let metadata = adapter::preview(bytes.clone())?;
-        let parent = PathBuf::from(destination)
-            .canonicalize()
-            .map_err(storage::io_error)?;
-        let folder = adapter::import_folder_name(&metadata.name, &metadata.id);
-        storage::validate_destination(&parent, std::slice::from_ref(&folder))?;
-        let root = parent.join(folder);
-        std::fs::create_dir_all(&root).map_err(storage::io_error)?;
-        self.add_with_options(bytes, root.to_string_lossy().into(), selected, options)
+        self.add_prepared(bytes, destination, selected, options, !self.is_private())
             .await
     }
 
@@ -694,6 +623,18 @@ impl Engine {
         destination: String,
         selected: Vec<u32>,
         options: TorrentAddOptions,
+    ) -> Result<String> {
+        self.add_prepared(bytes, destination, selected, options, false)
+            .await
+    }
+
+    async fn add_prepared(
+        &self,
+        bytes: Vec<u8>,
+        destination: String,
+        selected: Vec<u32>,
+        options: TorrentAddOptions,
+        create_import_subfolder: bool,
     ) -> Result<String> {
         let _operation = self.operations.write().await;
         self.ready()?;
@@ -710,7 +651,7 @@ impl Engine {
             ));
         }
         let metadata = adapter::preview(bytes.clone())?;
-        if self.handle(&metadata.id).is_ok() {
+        if self.handle(&metadata.id).is_ok() || self.unavailable_transfer(&metadata.id).is_some() {
             return Err(CoreError::Validation {
                 code: "input.this_torrent_is_already_in_your_library",
                 message: "This torrent is already in your library.".into(),
@@ -722,9 +663,35 @@ impl Engine {
                 message: "Select at least one file to download.".into(),
             });
         }
+        let mut created_root: Option<(PathBuf, storage_receipt::FileIdentity)> = None;
         let (root, storage_factory) = if let Some(payloads) = self.state.payloads() {
             let (root, factory) = payloads.prepare(Path::new(&destination), &metadata.id)?;
             (root, Some(factory))
+        } else if create_import_subfolder {
+            let parent = PathBuf::from(&destination)
+                .canonicalize()
+                .map_err(storage::io_error)?;
+            let folder = adapter::import_folder_name(&metadata.name, &metadata.id);
+            storage::validate_destination(&parent, std::slice::from_ref(&folder))?;
+            let candidate = parent.join(&folder);
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    let canonical = candidate.canonicalize().map_err(storage::io_error)?;
+                    let identity = storage_receipt::directory_identity(&canonical)?;
+                    created_root = Some((canonical.clone(), identity));
+                    (canonical, None)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if !candidate.is_dir() {
+                        return Err(CoreError::Storage(format!(
+                            "A file already exists at {}. Choose another folder.",
+                            candidate.display()
+                        )));
+                    }
+                    (candidate.canonicalize().map_err(storage::io_error)?, None)
+                }
+                Err(error) => return Err(storage::io_error(error)),
+            }
         } else {
             (
                 PathBuf::from(destination)
@@ -733,37 +700,86 @@ impl Engine {
                 None,
             )
         };
+
+        let rollback_created_root = |created: &Option<(PathBuf, storage_receipt::FileIdentity)>| {
+            if let Some((dir, identity)) = created {
+                let marker = uuid::Uuid::new_v4().to_string();
+                let _ = storage_receipt::remove_owned_directory(dir, identity, &marker);
+            }
+        };
+
         // Force one explicit root so preflight validation matches the engine's actual paths.
-        storage::validate_destination(
+        if let Err(error) = storage::validate_destination(
             &root,
             &metadata
                 .files
                 .iter()
                 .map(|f| f.name.clone())
                 .collect::<Vec<_>>(),
-        )?;
+        ) {
+            rollback_created_root(&created_root);
+            return Err(error);
+        }
         if !reuse
             && selected
                 .iter()
                 .any(|&index| root.join(&metadata.files[index as usize].name).exists())
         {
-            return Err(CoreError::Validation { code: "input.files_already_exist_here_enable_verification_of_existing", message: "Files already exist here. Enable verification of existing files or choose another folder.".into() });
+            rollback_created_root(&created_root);
+            return Err(CoreError::Validation {
+                code: "input.files_already_exist_here_enable_verification_of_existing",
+                message: "Files already exist here. Enable verification of existing files or choose another folder.".into(),
+            });
         }
-        let queued = self.queue.lock().unwrap().max_active > 0 || self.schedule_suspended();
-        // Commit accounting before membership so a statistics write failure cannot
-        // report an unsuccessful Add after the torrent has already been added.
-        self.accounting
-            .lock()
-            .unwrap()
-            .new_transfer(metadata.id.clone());
-        self.checkpoint_accounting(true)?;
-        // Save admission order before membership: a failed queue write must never
-        // report an unsuccessful Add after the torrent has already been added.
-        self.save_force_started(&metadata.id, false)?;
-        if add_to_top {
-            self.prepare_top_of_queue(&metadata.id)?;
+
+        let prior_queue = self.queue.lock().unwrap().clone();
+        let queued = prior_queue.max_active > 0 || self.schedule_suspended();
+        let mut accounting_added = false;
+        let mut queue_mutated = false;
+
+        let attempt: Result<()> = (|| {
+            if let Some(state_dir) = self.state.root()
+                && let Some((dir, identity)) = &created_root
+            {
+                storage_receipt::OwnershipStore::record_root(
+                    state_dir,
+                    &metadata.id,
+                    dir.clone(),
+                    identity.clone(),
+                )?;
+            }
+            // Commit accounting and admission order before membership so a pre-add failure
+            // cannot report an unsuccessful Add after the torrent has already been added.
+            self.accounting
+                .lock()
+                .unwrap()
+                .new_transfer(metadata.id.clone());
+            accounting_added = true;
+            self.checkpoint_accounting(true)?;
+            self.save_force_started(&metadata.id, false)?;
+            queue_mutated = true;
+            if add_to_top {
+                self.prepare_top_of_queue(&metadata.id)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = attempt {
+            if accounting_added {
+                self.accounting.lock().unwrap().entries.remove(&metadata.id);
+                let _ = self.checkpoint_accounting(true);
+            }
+            if queue_mutated {
+                let _ = self.save_queue(prior_queue);
+            }
+            if let Some(state_dir) = self.state.root() {
+                let _ = storage_receipt::OwnershipStore::remove_transfer(state_dir, &metadata.id);
+            }
+            rollback_created_root(&created_root);
+            return Err(error);
         }
-        self.session
+
+        let add_result = self
+            .session
             .add_torrent(
                 AddTorrent::TorrentFileBytes(bytes.into()),
                 Some(AddTorrentOptions {
@@ -779,7 +795,30 @@ impl Engine {
                 }),
             )
             .await
-            .map_err(adapter::engine_error)?;
+            .map_err(adapter::engine_error);
+
+        if let Err(error) = add_result {
+            self.accounting.lock().unwrap().entries.remove(&metadata.id);
+            let _ = self.checkpoint_accounting(true);
+            let _ = self.save_queue(prior_queue);
+            if let Some(state_dir) = self.state.root() {
+                let _ = storage_receipt::OwnershipStore::remove_transfer(state_dir, &metadata.id);
+            }
+            rollback_created_root(&created_root);
+            return Err(error);
+        }
+        if let Some(state_dir) = self.state.root()
+            && let Ok(handle) = self.handle(&metadata.id)
+        {
+            let opened = handle.opened_file_identities();
+            let _ = storage_receipt::OwnershipStore::record_opened_files(
+                state_dir,
+                &metadata.id,
+                &opened,
+                false,
+            );
+        }
+        let _ = self.reconcile_queue().await;
         self.sample_accounting();
         Ok(metadata.id)
     }
@@ -808,7 +847,20 @@ impl Engine {
         if self.stopping.load(Ordering::SeqCst) {
             return Err(CoreError::Stopping);
         }
-        let handle = self.handle(&id)?;
+        let handle = match self.handle(&id) {
+            Ok(handle) => handle,
+            Err(error) => {
+                if let Some(saved) = self.unavailable_transfer(&id) {
+                    if !paused {
+                        return Err(CoreError::Storage(saved.error.unwrap_or_else(|| {
+                            "This transfer is unavailable. Restore access and retry.".into()
+                        })));
+                    }
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         if !paused {
             self.validate_resume_destination(&handle)?;
         }
@@ -903,7 +955,13 @@ impl Engine {
         self.session
             .update_only_files(&handle, &indices.into_iter().map(|i| i as usize).collect())
             .await
-            .map_err(adapter::engine_error)
+            .map_err(adapter::engine_error)?;
+        if let Some(state_dir) = self.state.root() {
+            let opened = handle.opened_file_identities();
+            let _ =
+                storage_receipt::OwnershipStore::record_opened_files(state_dir, &id, &opened, true);
+        }
+        Ok(())
     }
 
     pub async fn force_recheck(&self, id: String) -> Result<()> {
@@ -922,6 +980,16 @@ impl Engine {
     pub async fn retry_transfer(&self, id: String) -> Result<()> {
         let _operation = self.operations.write().await;
         self.ready()?;
+        if let Some(saved) = self.unavailable_transfer(&id) {
+            if let Err(error) = self.restore_entry(&saved).await {
+                if let Some(row) = self.unavailable.lock().unwrap().get_mut(&saved.number) {
+                    row.error = Some(error.to_string());
+                }
+                return Err(error);
+            }
+            self.unavailable.lock().unwrap().remove(&saved.number);
+            return self.reconcile_queue().await;
+        }
         let handle = self.handle(&id)?;
         if !matches!(
             handle.stats_summary().state,
@@ -988,55 +1056,208 @@ impl Engine {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|notice| notice.torrent_id == id)
+            .is_some_and(|notice| {
+                notice.torrent_id == id || (delete_files && notice.torrent_id.is_empty())
+            })
         {
             return Err(CoreError::Storage(
                 "Resolve this transfer's pending file cleanup before removing it.".into(),
             ));
         }
+
+        if !delete_files {
+            if let Some(saved) = self.unavailable_transfer(&id) {
+                self.session
+                    .forget_saved(saved.number)
+                    .await
+                    .map_err(adapter::engine_error)?;
+                self.unavailable.lock().unwrap().remove(&saved.number);
+                self.accounting.lock().unwrap().entries.remove(&id);
+                if let Some(state_dir) = self.state.root() {
+                    let _ = storage_receipt::OwnershipStore::remove_transfer(state_dir, &id);
+                }
+                self.reconcile_queue().await?;
+                let saved_stats = self.checkpoint_accounting(true);
+                *self.statistics_warning.lock().unwrap() = saved_stats.err().map(|_| "Transfer statistics could not be saved. Check space and access to the library folder. Totals remain in memory until saving succeeds.".into());
+                return Ok(());
+            }
+            let handle = self.handle(&id)?;
+            self.session
+                .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false)
+                .await
+                .map_err(adapter::engine_error)?;
+            self.accounting.lock().unwrap().entries.remove(&id);
+            if let Some(payloads) = self.state.payloads() {
+                payloads.forget(&id);
+            }
+            if let Some(state_dir) = self.state.root() {
+                let _ = storage_receipt::OwnershipStore::remove_transfer(state_dir, &id);
+            }
+            self.reconcile_queue().await?;
+            let saved = self.checkpoint_accounting(true);
+            *self.statistics_warning.lock().unwrap() = saved.err().map(|_| "Transfer statistics could not be saved. Check space and access to the library folder. Totals remain in memory until saving succeeds.".into());
+            return Ok(());
+        }
+
+        if self.unavailable_transfer(&id).is_some() {
+            return Err(CoreError::Storage(
+                "Files cannot be deleted while this transfer's destination is unavailable. Reconnect and retry, or remove without deleting files.".into(),
+            ));
+        }
+        let state_dir = self.state.require_library()?.to_path_buf();
         let handle = self.handle(&id)?;
         let record = adapter::record(&handle);
-        storage::validate_destination(
-            Path::new(&record.destination),
-            &record
-                .files
-                .iter()
-                .map(|f| f.name.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        self.session
-            .delete(
-                librqbit::api::TorrentIdOrHash::Id(handle.id()),
-                delete_files,
-            )
-            .await
-            .map_err(adapter::engine_error)?;
-        self.accounting.lock().unwrap().entries.remove(&id);
-        if let Some(payloads) = self.state.payloads() {
-            payloads.forget(&id);
+        let root_path = PathBuf::from(&record.destination);
+        let relative_names: Vec<String> = record.files.iter().map(|f| f.name.clone()).collect();
+        storage::validate_destination(&root_path, &relative_names)?;
+        let canonical_root = root_path.canonicalize().map_err(storage::io_error)?;
+
+        let ownership = storage_receipt::OwnershipStore::load(&state_dir)?;
+        let mut claimed_paths = std::collections::HashSet::<PathBuf>::new();
+        let mut claimed_identities =
+            std::collections::HashSet::<storage_receipt::FileIdentity>::new();
+        let mut other_roots = std::collections::HashSet::<PathBuf>::new();
+
+        let other_handles = self.session.with_torrents(|torrents| {
+            torrents
+                .filter_map(|(_, other)| {
+                    let other_id = adapter::torrent_id(other);
+                    (other_id != id).then(|| (other_id, other.clone()))
+                })
+                .collect::<Vec<_>>()
+        });
+        for (other_id, other) in other_handles {
+            let other_record = adapter::record(&other);
+            let other_raw = PathBuf::from(&other_record.destination);
+            let other_canon = other_raw.canonicalize().unwrap_or(other_raw);
+            other_roots.insert(other_canon.clone());
+            for file in &other_record.files {
+                claimed_paths.insert(other_canon.join(&file.name));
+                if let Ok(Some(opened)) = storage_receipt::open_relative(&other_canon, &file.name)
+                    && let Ok(stamp) = storage_receipt::FileStamp::read(&opened)
+                {
+                    claimed_identities.insert(stamp.identity);
+                }
+            }
+            for (_, identity) in other.opened_file_identities() {
+                claimed_identities.insert(storage_receipt::FileIdentity::from_tuple(identity));
+            }
+            if let Some(owned) = ownership.transfers.get(&other_id) {
+                for identity in owned.files.values() {
+                    claimed_identities.insert(identity.clone());
+                }
+            }
         }
+        for saved in self.unavailable.lock().unwrap().values() {
+            if saved.id == id {
+                continue;
+            }
+            let other_raw =
+                PathBuf::from(saved.saved["output_folder"].as_str().unwrap_or_default());
+            let other_canon = other_raw.canonicalize().unwrap_or(other_raw);
+            other_roots.insert(other_canon.clone());
+            if let Some(owned) = ownership.transfers.get(&saved.id) {
+                for (rel, identity) in &owned.files {
+                    claimed_paths.insert(other_canon.join(rel));
+                    claimed_identities.insert(identity.clone());
+                }
+            }
+        }
+
+        let live_opened: HashMap<String, storage_receipt::FileIdentity> = handle
+            .opened_file_identities()
+            .into_iter()
+            .map(|(rel, ident)| {
+                (
+                    rel.to_string_lossy().into_owned(),
+                    storage_receipt::FileIdentity::from_tuple(ident),
+                )
+            })
+            .collect();
+        let persisted_transfer = ownership.transfers.get(&id);
+        let mut candidate_names = std::collections::BTreeSet::<String>::new();
+        for name in &relative_names {
+            candidate_names.insert(name.clone());
+        }
+        for name in live_opened.keys() {
+            candidate_names.insert(name.clone());
+        }
+        if let Some(owned) = persisted_transfer {
+            for name in owned.files.keys() {
+                candidate_names.insert(name.clone());
+            }
+        }
+
+        let mut files_to_remove = Vec::new();
+        for rel in candidate_names {
+            let full = canonical_root.join(&rel);
+            if claimed_paths.contains(&full) {
+                continue;
+            }
+            if storage_receipt::open_relative(&canonical_root, &rel)?.is_none() {
+                continue;
+            }
+            let expected = persisted_transfer
+                .and_then(|owned| owned.files.get(&rel))
+                .or_else(|| live_opened.get(&rel))
+                .cloned();
+            let Some(expected) = expected else {
+                continue;
+            };
+            if claimed_identities.contains(&expected) {
+                continue;
+            }
+            files_to_remove.push((rel, expected));
+        }
+
+        let owned_root = persisted_transfer
+            .and_then(|owned| owned.owned_root.as_ref())
+            .filter(|root| {
+                root.path == canonical_root
+                    && root.path != self.download_directory
+                    && !other_roots.iter().any(|other| {
+                        other.starts_with(&canonical_root) || canonical_root.starts_with(other)
+                    })
+            })
+            .map(|root| root.identity.clone());
+
+        let info_hash = handle.info_hash().as_string();
+        handle.quiesce().map_err(adapter::engine_error)?;
+        if let Err(error) = layout_journal::begin_removal(
+            &state_dir,
+            &id,
+            &info_hash,
+            &canonical_root,
+            files_to_remove,
+            owned_root,
+        ) {
+            let _ = self.session.set_queued(&handle, handle.is_queued()).await;
+            return Err(error);
+        }
+
+        if let Err(error) = self
+            .session
+            .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false)
+            .await
+        {
+            let state_clone = state_dir.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || layout_journal::recover(&state_clone)).await;
+            let _ = self.session.set_queued(&handle, handle.is_queued()).await;
+            return Err(adapter::engine_error(error));
+        }
+
+        self.accounting.lock().unwrap().entries.remove(&id);
+        let _ = storage_receipt::OwnershipStore::remove_transfer(&state_dir, &id);
         self.reconcile_queue().await?;
         let saved = self.checkpoint_accounting(true);
         *self.statistics_warning.lock().unwrap() = saved.err().map(|_| "Transfer statistics could not be saved. Check space and access to the library folder. Totals remain in memory until saving succeeds.".into());
-        if delete_files {
-            let root = Path::new(&record.destination);
-            // Unselected boundary-piece files use private storage. The session
-            // deletes those files, but its metadata only lists payload folders.
-            storage::remove_empty_directory(
-                root,
-                &format!(".seedhop-parts/{}", handle.info_hash().as_string()),
-            )?;
-            storage::remove_empty_directory(root, ".seedhop-parts")?;
-            // Native imports create a folder named after the torrent. Keep the
-            // configured download parent and any folder containing other files.
-            let folder = adapter::import_folder_name(&record.name, &record.id);
-            if root.file_name().is_some_and(|name| name == folder.as_str())
-                && root != self.download_directory
-                && let Some(parent) = root.parent()
-            {
-                storage::remove_empty_directory(parent, &folder)?;
-            }
-        }
+
+        let state_clone = state_dir.clone();
+        let recovery = tokio::task::spawn_blocking(move || layout_journal::recover(&state_clone))
+            .await
+            .map_err(adapter::engine_error)?;
+        *self.storage_recovery.lock().unwrap() = recovery;
         Ok(())
     }
 

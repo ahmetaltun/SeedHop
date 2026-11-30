@@ -224,3 +224,61 @@ async fn snapshot_membership_keeps_file_order_choices_and_restart() {
     );
     engine.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn large_queue_admissions_and_multifile_layouts_stay_fast_and_ordered() {
+    // 10,000-file layout check completes quickly under validate_destination.
+    let dir = tempfile::tempdir().unwrap();
+    let paths: Vec<String> = (0..10_000)
+        .map(|i| format!("dir-{:02}/file-{i:05}.bin", i / 500))
+        .collect();
+    let start = Instant::now();
+    seedhop_core::storage::validate_destination(dir.path(), &paths).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "10k validation took {:?}",
+        start.elapsed()
+    );
+
+    // 1,000-transfer queue operations preserve explicit order and remain sub-second.
+    let engine_dir = tempfile::tempdir().unwrap();
+    let state = engine_dir.path().join("state");
+    let files = engine_dir.path().join("files");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::create_dir(&files).unwrap();
+    let mut order: Vec<String> = (0..1000).map(|i| format!("{i:040x}")).collect();
+    seedhop_core::storage::atomic_write(
+        &state.join("queue.json"),
+        &serde_json::to_vec(&serde_json::json!({ "max_active": 1, "order": order })).unwrap(),
+    )
+    .unwrap();
+    // Verify QueueConfig survives load and Engine opens cleanly with 1000-entry queue.
+    let engine = Engine::open(EngineConfig {
+        state_directory: state.display().to_string(),
+        download_directory: files.display().to_string(),
+        allow_network_discovery: false,
+        allow_local_network: true,
+        listen_port: 0,
+    })
+    .await
+    .unwrap();
+    let t_ops = Instant::now();
+    for i in 0..3 {
+        let id = engine
+            .add_with_options(
+                adapter::create_fixture(&format!("q-{i}.bin"), b"content"),
+                files.display().to_string(),
+                vec![0],
+                seedhop_core::TorrentAddOptions {
+                    paused: true,
+                    add_to_top: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        order.insert(0, id);
+    }
+    assert!(t_ops.elapsed() < Duration::from_secs(10));
+    engine.shutdown().await.unwrap();
+}

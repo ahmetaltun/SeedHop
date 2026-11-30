@@ -79,24 +79,41 @@ final class EngineHost: NSObject, EngineServiceProtocol, NSXPCListenerDelegate {
         let discovery = true
         #endif
         #if SEEDHOP_SANDBOX
+        var unavailableFolders = Set<String>()
         do {
-            try folderAccess.requireAccess(to: downloads)
             let sessionURL = try libraryDirectory.appendingPathComponent("session/session.json")
             if FileManager.default.fileExists(atPath: sessionURL.path) {
                 let session = try JSONSerialization.jsonObject(with: Data(contentsOf: sessionURL)) as? [String: Any]
                 guard let session, let torrents = session["torrents"] as? [String: [String: Any]] else { throw FolderAccessFailure.unavailable }
+                var folders: Set<String> = [downloads]
                 for torrent in torrents.values {
                     guard let folder = torrent["output_folder"] as? String else { throw FolderAccessFailure.unavailable }
-                    try folderAccess.requireAccess(to: folder)
+                    folders.insert(folder)
                 }
+                for folder in folders {
+                    do { try folderAccess.requireAccess(to: folder) }
+                    catch { unavailableFolders.insert(folder) }
+                }
+            } else {
+                try folderAccess.requireAccess(to: downloads)
             }
         } catch { throw HostFailure(code:FolderAccessFailure.noticeCode(for:error)) }
-        #endif
+        let core = try EngineBridge.newWithUnavailableFolders(stateDirectory:libraryDirectory.path, downloadDirectory:downloads, discovery:discovery, allowLocalNetwork:allowLocalNetwork, unavailableFolders:unavailableFolders.sorted())
+        #else
         let core = try EngineBridge(stateDirectory: libraryDirectory.path, downloadDirectory: downloads, discovery: discovery, allowLocalNetwork:allowLocalNetwork)
+        #endif
         runIntent.session = RunIntent.currentSession; runIntent.running = true
         runIntent.downloadDirectory = downloads
         do { try persistIntent() }
-        catch { try? core.shutdown(); throw error }
+        catch {
+            do { try core.shutdown() }
+            catch {
+                stopping = true
+                engine = core
+                _ = exitAfterReply(error)
+            }
+            throw error
+        }
         engine = core
         activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep], reason: "Maintaining torrent transfers")
         return core
@@ -273,7 +290,17 @@ final class EngineHost: NSObject, EngineServiceProtocol, NSXPCListenerDelegate {
         case "reannounce":
             return EngineReply(reannounce:try JSONDecoder().decode(ReannounceSummary.self, from:Data(core.forceReannounce(id:r.id ?? "",targetIds:r.targetIds,instanceId:r.engineInstanceId ?? "").utf8)))
         case "recheck": try core.forceRecheck(id:r.id ?? "")
-        case "retry": try core.retryTransfer(id:r.id ?? "")
+        case "retry":
+            #if SEEDHOP_SANDBOX
+            if !privateSession {
+                guard let id = r.id, let transfer = try core.snapshot().torrents.first(where: { $0.id == id }) else {
+                    throw HostFailure(code:"input.this_torrent_is_no_longer_in_the_library")
+                }
+                do { try folderAccess.requireAccess(to:transfer.destination) }
+                catch { throw HostFailure(code:FolderAccessFailure.noticeCode(for:error)) }
+            }
+            #endif
+            try core.retryTransfer(id:r.id ?? "")
         case "piecePreferences": try core.setPiecePreferences(id:r.id ?? "", sequential:r.sequential, firstLastPieces:r.firstLastPieces)
         case "priorities": try core.setFilePriorities(id:r.id ?? "", priorities:Data(r.priorities ?? []))
         case "queue": try core.setQueue(maxActive:r.maxActiveDownloads ?? 0)
@@ -325,20 +352,27 @@ final class EngineHost: NSObject, EngineServiceProtocol, NSXPCListenerDelegate {
         }
         do { try current?.shutdown() }
         catch {
-            if privateSession { DispatchQueue.global().asyncAfter(deadline:.now() + 0.2) { exit(1) } }
-            throw error
+            // Runtime teardown has started. This process cannot serve another
+            // engine. Report the failure and let process exit release ownership.
+            return exitAfterReply(error)
         }
         lifecycle.lock(); defer { lifecycle.unlock() }
         engine = nil
         runIntent.running = false
         privateFolder?.stopAccessingSecurityScopedResource(); privateFolder = nil
         if let activity { ProcessInfo.processInfo.endActivity(activity); self.activity = nil }
-        // Reply first; process exit is the final disk-ownership barrier.
-        defer { DispatchQueue.global().asyncAfter(deadline:.now() + 0.2) { exit(0) } }
         // A preferences-only foreground helper never owned the engine's run
         // intent. Do not create a library or overwrite a background owner's intent.
-        if !privateSession, current != nil || background { try persistIntent() }
-        return EngineReply(stoppedProcessID:ProcessInfo.processInfo.processIdentifier)
+        do {
+            if !privateSession, current != nil || background { try persistIntent() }
+        } catch { return exitAfterReply(error) }
+        return exitAfterReply()
+    }
+    private func exitAfterReply(_ error: Error? = nil) -> EngineReply {
+        // Reply first; process exit is the final disk-ownership barrier.
+        DispatchQueue.global().asyncAfter(deadline:.now() + 0.2) { exit(0) }
+        let message = error.map { EngineMessage(code:"engine.failed",diagnostic:$0.localizedDescription) }
+        return EngineReply(errorMessage:message,stoppedProcessID:ProcessInfo.processInfo.processIdentifier)
     }
     private func stopForDisconnect() {
         do { _ = try shutdown(explicitStop:false,disconnected:true) }

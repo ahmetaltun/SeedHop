@@ -1210,7 +1210,27 @@ impl DhtWorker {
         let reader = async {
             let mut buf = vec![0u8; 16384];
             loop {
-                let (size, addr) = socket.recv_from(&mut buf).await.map_err(Error::Recv)?;
+                let (size, addr) = match socket.recv_from(&mut buf).await {
+                    Ok(res) => res,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionRefused
+                                | std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::AddrNotAvailable
+                                | std::io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        debug!("transient UDP receive error in DHT framer: {e:#}");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    Err(e) => return Err(Error::Recv(e)),
+                };
                 match bprotocol::deserialize_message::<ByteBufOwned>(&buf[..size]) {
                     Ok(msg) => match output_tx.send((msg, addr)).await {
                         Ok(_) => {}

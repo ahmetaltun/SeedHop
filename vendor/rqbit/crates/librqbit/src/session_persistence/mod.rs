@@ -50,6 +50,19 @@ impl SerializedTorrent {
     pub fn info_hash(&self) -> &Id20 {
         &self.info_hash
     }
+    pub(crate) fn into_verified_local(
+        mut self,
+        bytes: Bytes,
+    ) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
+        let parsed = librqbit_core::torrent_metainfo::torrent_from_bytes(&bytes)?;
+        anyhow::ensure!(
+            parsed.info_hash == self.info_hash,
+            "saved metadata identity mismatch"
+        );
+        self.torrent_bytes = bytes;
+        self.into_add_torrent()
+    }
+
     pub fn into_add_torrent(mut self) -> anyhow::Result<(AddTorrent<'static>, AddTorrentOptions)> {
         if let Some(expected) = &self.info_hash_v2 {
             anyhow::ensure!(
@@ -89,6 +102,14 @@ impl SerializedTorrent {
             }
         }
         let add_torrent = if !self.torrent_bytes.is_empty() {
+            if self.info_hash_v2.is_none() {
+                let parsed =
+                    librqbit_core::torrent_metainfo::torrent_from_bytes(&self.torrent_bytes)?;
+                anyhow::ensure!(
+                    parsed.info_hash == self.info_hash,
+                    "saved v1 identity does not match metadata"
+                );
+            }
             AddTorrent::TorrentFileBytes(self.torrent_bytes)
         } else {
             let magnet = Magnet::from_id20(

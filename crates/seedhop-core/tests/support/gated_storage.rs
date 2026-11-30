@@ -98,4 +98,8 @@ impl TorrentStorage for Storage {
             gate: self.gate.clone(),
         }))
     }
+    #[cfg(unix)]
+    fn opened_file_identities(&self) -> Vec<(std::path::PathBuf, (u64, u64, Option<(u64, u32)>))> {
+        self.inner.opened_file_identities()
+    }
 }

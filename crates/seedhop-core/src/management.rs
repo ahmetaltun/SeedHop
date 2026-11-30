@@ -11,6 +11,23 @@ pub(crate) struct QueueConfig {
     pub force_started: BTreeSet<String>,
 }
 impl QueueConfig {
+    fn sync_members(&mut self, ids: &[&str]) -> bool {
+        let old_counts = (self.order.len(), self.force_started.len());
+        let mut missing: HashSet<_> = ids.iter().copied().collect();
+        self.force_started
+            .retain(|id| missing.contains(id.as_str()));
+        self.order.retain(|id| missing.remove(id.as_str()));
+        let removed = old_counts != (self.order.len(), self.force_started.len());
+        let added = !missing.is_empty();
+        self.order.extend(
+            ids.iter()
+                .copied()
+                .filter(|id| missing.remove(id))
+                .map(str::to_owned),
+        );
+        removed || added
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
         let path = root.join("queue.json");
         if !path.exists() {
@@ -195,13 +212,16 @@ impl Engine {
     pub async fn move_in_queue(&self, id: String, position: u32) -> Result<()> {
         let _operation = self.operations.write().await;
         self.ready()?;
-        self.handle(&id)?;
-        let mut config = self.queue.lock().unwrap().clone();
-        for torrent in self.snapshot()?.torrents {
-            if !config.order.contains(&torrent.id) {
-                config.order.push(torrent.id);
-            }
+        if self.handle(&id).is_err() && self.unavailable_transfer(&id).is_none() {
+            return Err(CoreError::Validation {
+                code: "input.this_torrent_is_no_longer_in_the_library",
+                message: "This torrent is no longer in the library.".into(),
+            });
         }
+        let mut config = self.queue.lock().unwrap().clone();
+        let snapshot = self.snapshot()?;
+        let ids: Vec<_> = snapshot.torrents.iter().map(|t| t.id.as_str()).collect();
+        config.sync_members(&ids);
         config.order.retain(|item| item != &id);
         config.order.insert(
             (position.saturating_sub(1) as usize).min(config.order.len()),
@@ -217,34 +237,34 @@ impl Engine {
             .session
             .with_torrents(|items| items.map(|(_, t)| t.clone()).collect::<Vec<_>>());
         handles.sort_by_key(|t| t.id());
-        config
-            .order
-            .retain(|item| item != id && handles.iter().any(|t| adapter::torrent_id(t) == *item));
-        for handle in &handles {
-            let item = adapter::torrent_id(handle);
-            if !config.order.contains(&item) {
-                config.order.push(item);
-            }
-        }
+        let handles: Vec<_> = handles
+            .into_iter()
+            .map(|handle| (adapter::torrent_id(&handle), handle))
+            .collect();
+        let unavailable = self.unavailable_ids();
+        let ids: Vec<_> = handles
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .chain(unavailable.iter().map(String::as_str))
+            .collect();
+        config.sync_members(&ids);
+        let active: HashSet<_> = handles
+            .iter()
+            .filter(|(_, t)| !t.is_paused() && !t.is_queued() && !t.stats_summary().finished)
+            .map(|(key, _)| key.as_str())
+            .collect();
         // Keep current downloads ahead of this admission, so the normal queue
         // reconciler cannot preempt them. Existing queue-move behavior is unchanged.
         let position = config
             .order
             .iter()
-            .rposition(|item| {
-                handles.iter().any(|t| {
-                    adapter::torrent_id(t) == *item
-                        && !t.is_paused()
-                        && !t.is_queued()
-                        && !t.stats_summary().finished
-                })
-            })
+            .rposition(|item| active.contains(item.as_str()))
             .map_or(0, |p| p + 1);
         config.order.insert(position, id.to_owned());
         self.save_queue(config)
     }
 
-    fn save_queue(&self, config: QueueConfig) -> Result<()> {
+    pub(crate) fn save_queue(&self, config: QueueConfig) -> Result<()> {
         if let Some(root) = self.state.root() {
             storage::atomic_write(
                 &root.join("queue.json"),
@@ -265,23 +285,14 @@ impl Engine {
             .into_iter()
             .map(|handle| (adapter::torrent_id(&handle), handle))
             .collect();
-        let live_ids: HashSet<_> = handles.iter().map(|(id, _)| id.as_str()).collect();
-        let mut config = self.queue.lock().unwrap().clone();
-        let old_counts = (config.order.len(), config.force_started.len());
-        config
-            .force_started
-            .retain(|id| live_ids.contains(id.as_str()));
-        config.order.retain(|id| live_ids.contains(id.as_str()));
-        let removed = old_counts != (config.order.len(), config.force_started.len());
-        let known: HashSet<_> = config.order.iter().map(String::as_str).collect();
-        let new_ids: Vec<_> = handles
+        let unavailable = self.unavailable_ids();
+        let ids: Vec<_> = handles
             .iter()
-            .map(|(id, _)| id)
-            .filter(|id| !known.contains(id.as_str()))
-            .cloned()
+            .map(|(id, _)| id.as_str())
+            .chain(unavailable.iter().map(String::as_str))
             .collect();
-        if removed || !new_ids.is_empty() {
-            config.order.extend(new_ids);
+        let mut config = self.queue.lock().unwrap().clone();
+        if config.sync_members(&ids) {
             self.save_queue(config.clone())?;
         }
         let positions: HashMap<_, _> = config
@@ -322,7 +333,10 @@ impl Engine {
                 slots += 1;
                 slots > config.max_active
             };
-            if queued != handle.is_queued() {
+            let stuck_quiesced = matches!(stats.state, librqbit::TorrentStatsState::Paused)
+                && !handle.is_paused()
+                && !queued;
+            if queued != handle.is_queued() || stuck_quiesced {
                 changes.push((handle, queued));
             }
         }
@@ -418,17 +432,18 @@ impl Engine {
                 .collect::<Vec<_>>(),
         )?;
         storage::validate_destination(&root, &targets)?;
-        for (i, path) in targets.iter().enumerate() {
-            if targets.iter().enumerate().any(|(j, other)| {
-                i != j
-                    && (Path::new(path) == Path::new(other)
-                        || Path::new(path).starts_with(Path::new(other)))
-            }) {
-                return Err(CoreError::Validation {
-                    code: "input.two_files_cannot_share_a_path_or_contain",
-                    message: "Two files cannot share a path or contain one another.".into(),
-                });
-            }
+        let paths: HashSet<_> = targets.iter().map(Path::new).collect();
+        if paths.len() != targets.len()
+            || paths.iter().any(|path| {
+                path.ancestors()
+                    .skip(1)
+                    .any(|parent| paths.contains(parent))
+            })
+        {
+            return Err(CoreError::Validation {
+                code: "input.two_files_cannot_share_a_path_or_contain",
+                message: "Two files cannot share a path or contain one another.".into(),
+            });
         }
         let changed: Vec<_> = record
             .files
@@ -575,6 +590,15 @@ impl Engine {
             .force_recheck(&handle)
             .await
             .map_err(adapter::engine_error)?;
+        if let Some(state_dir) = self.state.root() {
+            if root != old_root {
+                let _ = crate::storage_receipt::OwnershipStore::clear_root(state_dir, &record.id);
+            }
+            let opened = handle.opened_file_identities();
+            let _ = crate::storage_receipt::OwnershipStore::record_opened_files(
+                state_dir, &record.id, &opened, false,
+            );
+        }
         cleanup.map_err(|error| {
             CoreError::Storage(format!(
                 "The new location is saved and active. Some original copies were retained: {error}"

@@ -201,3 +201,35 @@ async fn local_tracker_requests_require_explicit_permission() {
         engine.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_network_policy_with_missing_interface_stops_existing_traffic_and_stays_blocked() {
+    let state = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let cfg = config(state.path(), files.path());
+    let engine = Engine::open(cfg).await.unwrap();
+    let before = engine.snapshot().unwrap();
+    let mut interface = network_interfaces().unwrap().into_iter().next().unwrap();
+    interface.index = u32::MAX;
+    let disappeared = NetworkPolicy {
+        version: 1,
+        interface: Some(interface),
+        dns_server: Some("1.1.1.1".parse().unwrap()),
+        allow_local_network: false,
+    };
+    let result = engine
+        .set_network_policy(serde_json::to_string(&disappeared).unwrap())
+        .await;
+    assert!(matches!(
+        result,
+        Err(seedhop_core::CoreError::NetworkBlocked)
+    ));
+    assert!(engine.snapshot().unwrap().network_blocked);
+    assert!(
+        tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, before.listen_port))
+            .await
+            .is_err(),
+        "Existing listener must stop even when selected interface disappeared"
+    );
+    engine.shutdown().await.unwrap();
+}

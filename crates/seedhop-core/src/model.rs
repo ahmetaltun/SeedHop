@@ -66,7 +66,7 @@ pub struct FileRecord {
     pub priority: u8,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct TorrentRecord {
     pub id: String,

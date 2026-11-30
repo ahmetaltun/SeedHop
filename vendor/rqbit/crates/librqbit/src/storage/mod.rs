@@ -173,6 +173,11 @@ pub trait TorrentStorage: Send + Sync {
     fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         Ok(())
     }
+
+    #[cfg(unix)]
+    fn opened_file_identities(&self) -> Vec<(std::path::PathBuf, (u64, u64, Option<(u64, u32)>))> {
+        Vec::new()
+    }
 }
 
 impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
@@ -213,5 +218,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn on_piece_completed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
         (**self).on_piece_completed(piece_id)
+    }
+
+    #[cfg(unix)]
+    fn opened_file_identities(&self) -> Vec<(std::path::PathBuf, (u64, u64, Option<(u64, u32)>))> {
+        (**self).opened_file_identities()
     }
 }

@@ -3,7 +3,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use buffers::{ByteBuf, ByteBufOwned};
 use librqbit_core::{
     lengths::{ChunkInfo, ValidPieceIndex},
@@ -48,6 +48,17 @@ pub fn update_hash_from_file<Sha1: ISha1>(
     Ok(())
 }
 
+#[derive(Debug)]
+pub struct InitialCheckPaused;
+
+impl std::fmt::Display for InitialCheckPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("initial check paused")
+    }
+}
+
+impl std::error::Error for InitialCheckPaused {}
+
 pub(crate) struct FileOps<'a> {
     torrent: &'a ValidatedTorrentMetaV1Info<ByteBufOwned>,
     files: &'a dyn TorrentStorage,
@@ -75,13 +86,14 @@ impl<'a> FileOps<'a> {
         progress: &AtomicU64,
         pause_requested: &AtomicBool,
     ) -> anyhow::Result<BF> {
+        progress.store(0, Ordering::Relaxed);
         if self.torrent.info().v2.is_some() {
             let mut have = BF::from_boxed_slice(
                 vec![0u8; self.torrent.lengths().piece_bitfield_bytes()].into(),
             );
             for piece in self.torrent.lengths().iter_piece_infos() {
                 if pause_requested.load(Ordering::Relaxed) {
-                    bail!("initial check paused");
+                    return Err(anyhow::Error::new(InitialCheckPaused));
                 }
                 let checked = self.check_piece(piece.piece_index);
                 if let Err(error) = &checked
@@ -135,7 +147,7 @@ impl<'a> FileOps<'a> {
 
         for piece_info in self.torrent.lengths().iter_piece_infos() {
             if pause_requested.load(Ordering::Relaxed) {
-                bail!("initial check paused");
+                return Err(anyhow::Error::new(InitialCheckPaused));
             }
 
             piece_files.clear();

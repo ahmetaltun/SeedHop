@@ -3,6 +3,7 @@ use crate::{
     storage_receipt::{self as receipt, CopyEvent, FileIdentity, FileStamp},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::File,
@@ -36,6 +37,39 @@ pub(crate) struct Journal {
     original_identity: FileIdentity,
     destination_identity: FileIdentity,
     entries: Vec<Entry>,
+}
+
+// Layout records written by earlier releases have no discriminator. Removal
+// records use a separate shape in the same exclusive transaction slot.
+enum Record {
+    Layout(Journal),
+    Removal(Removal),
+}
+
+impl Record {
+    fn id(&self) -> &str {
+        match self {
+            Self::Layout(journal) => &journal.id,
+            Self::Removal(removal) => &removal.id,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Removal {
+    version: u32,
+    id: String,
+    torrent_id: String,
+    #[serde(default)]
+    info_hash: String,
+    root: PathBuf,
+    root_identity: FileIdentity,
+    owned_root: Option<FileIdentity>,
+    files: Vec<(String, FileIdentity)>,
+    // Detect newly adopted paths during a delayed cleanup. The caller excludes
+    // already shared files when recording the original intent.
+    neighboring_layouts: HashMap<String, [u8; 32]>,
+    files_cleaned: bool,
 }
 
 fn quarantine(name: &str, id: &str, index: usize, side: &str) -> String {
@@ -297,32 +331,249 @@ impl Journal {
     }
 }
 
-fn load(state: &Path) -> Result<Option<Journal>> {
+fn load(state: &Path) -> Result<Option<Record>> {
     let Some(file) = receipt::open_relative(state, NAME)? else {
         return Ok(None);
     };
-    serde_json::from_reader(file)
-        .map(Some)
-        .map_err(|error| CoreError::CorruptState(error.to_string()))
+    let value: serde_json::Value = serde_json::from_reader(file)
+        .map_err(|error| CoreError::CorruptState(error.to_string()))?;
+    if value.get("files_cleaned").is_some() {
+        serde_json::from_value(value).map(Record::Removal)
+    } else {
+        serde_json::from_value(value).map(Record::Layout)
+    }
+    .map(Some)
+    .map_err(|error| CoreError::CorruptState(error.to_string()))
 }
 
-fn saved_layout(state: &Path, id: &str) -> Result<Layout> {
+fn durable_session(state: &Path) -> Result<serde_json::Value> {
     let file =
         receipt::open_relative(&state.join("session"), "session.json")?.ok_or_else(|| {
             CoreError::CorruptState("The saved session is missing. Keep all copies.".into())
         })?;
-    let session: serde_json::Value = serde_json::from_reader(file)
+    let session: serde_json::Value = serde_json::from_reader(&file)
         .map_err(|error| CoreError::CorruptState(error.to_string()))?;
     // A save may have renamed its database before reporting a directory flush
     // failure. Establish durability before using that layout to delete copies.
-    File::open(state.join("session/session.json"))
-        .map_err(storage::io_error)?
-        .sync_all()
-        .map_err(storage::io_error)?;
+    file.sync_all().map_err(storage::io_error)?;
     File::open(state.join("session"))
         .map_err(storage::io_error)?
         .sync_all()
         .map_err(storage::io_error)?;
+    if !session["torrents"].is_object() {
+        return Err(CoreError::CorruptState(
+            "Missing saved transfer table.".into(),
+        ));
+    }
+    Ok(session)
+}
+
+fn removal_membership(
+    session: &serde_json::Value,
+    id: &str,
+    root: &Path,
+) -> Result<(bool, HashMap<String, [u8; 32]>)> {
+    let mut present = false;
+    let mut neighbors = HashMap::new();
+    for row in session["torrents"]
+        .as_object()
+        .expect("validated transfer table")
+        .values()
+    {
+        let key = row["info_hash_v2"]
+            .as_str()
+            .or_else(|| row["info_hash"].as_str())
+            .ok_or_else(|| CoreError::CorruptState("Missing saved transfer identity.".into()))?;
+        if key == id {
+            present = true;
+            continue;
+        }
+        let directory = Path::new(
+            row["output_folder"]
+                .as_str()
+                .ok_or_else(|| CoreError::CorruptState("Missing saved destination.".into()))?,
+        );
+        let directory = directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.to_owned());
+        if root.starts_with(&directory) || directory.starts_with(root) {
+            let layout = (
+                &directory,
+                &row["file_names"],
+                &row["file_name_mapping_version"],
+                &row["only_files"],
+            );
+            let bytes = serde_json::to_vec(&layout).map_err(crate::adapter::engine_error)?;
+            neighbors.insert(key.to_owned(), Sha256::digest(bytes).into());
+        }
+    }
+    Ok((present, neighbors))
+}
+
+pub(crate) fn begin_removal(
+    state: &Path,
+    torrent_id: &str,
+    info_hash: &str,
+    root: &Path,
+    files: Vec<(String, FileIdentity)>,
+    owned_root: Option<FileIdentity>,
+) -> Result<()> {
+    if load(state)?.is_some() {
+        return Err(CoreError::Storage(
+            "Resolve the previous file cleanup before deleting files.".into(),
+        ));
+    }
+    let root = root.canonicalize().map_err(storage::io_error)?;
+    let root_identity = receipt::directory_identity(&root)?;
+    let session = durable_session(state)?;
+    let (present, neighboring_layouts) = removal_membership(&session, torrent_id, &root)?;
+    if !present {
+        return Err(CoreError::Storage(
+            "The transfer is absent from the saved library.".into(),
+        ));
+    }
+    let removal = Removal {
+        version: 2,
+        id: uuid::Uuid::new_v4().to_string(),
+        torrent_id: torrent_id.to_owned(),
+        info_hash: info_hash.to_owned(),
+        root,
+        owned_root: owned_root.filter(|expected| expected == &root_identity),
+        root_identity,
+        files,
+        neighboring_layouts,
+        files_cleaned: false,
+    };
+    removal.validate(state)?;
+    removal.save(state)?;
+    checkpoint("removal-journal");
+    Ok(())
+}
+
+impl Removal {
+    fn save(&self, state: &Path) -> Result<()> {
+        storage::atomic_write(
+            &state.join(NAME),
+            &serde_json::to_vec(self).map_err(crate::adapter::engine_error)?,
+        )
+    }
+
+    fn validate(&self, state: &Path) -> Result<()> {
+        if self.version != 2
+            || uuid::Uuid::parse_str(&self.id).is_err()
+            || !matches!(self.torrent_id.len(), 40 | 64)
+            || !self.torrent_id.bytes().all(|b| b.is_ascii_hexdigit())
+            || !self.root.is_absolute()
+        {
+            return Err(CoreError::CorruptState(
+                "Invalid removal recovery record.".into(),
+            ));
+        }
+        let state_root = state.canonicalize().map_err(storage::io_error)?;
+        if self.root.starts_with(&state_root)
+            || self.files.iter().any(|(name, _)| {
+                let path = Path::new(name);
+                path.as_os_str().is_empty()
+                    || path
+                        .components()
+                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                    || self.root.join(path).starts_with(&state_root)
+            })
+        {
+            return Err(CoreError::Storage(
+                "A removal path overlaps library state or is unsafe.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn membership(&self, state: &Path) -> Result<(bool, HashMap<String, [u8; 32]>)> {
+        self.validate(state)?;
+        removal_membership(&durable_session(state)?, &self.torrent_id, &self.root)
+    }
+
+    fn recover(mut self, state: &Path) -> Option<StorageRecovery> {
+        let membership = self.membership(state);
+        let can_keep_copies = membership.is_ok();
+        let result = membership.and_then(|(present, neighbors)| {
+            if !present {
+                if neighbors.iter().any(|(key, layout)| self.neighboring_layouts.get(key) != Some(layout)) {
+                    return Err(CoreError::Storage("Another transfer now uses this folder with a different layout. Inspect the remaining files.".into()));
+                }
+                self.cleanup(state)?;
+            }
+            remove_record(state, &self.id)
+        });
+        let error = result.err()?;
+        Some(StorageRecovery {
+            id: self.id,
+            torrent_id: self.torrent_id,
+            active_location: "removed".into(),
+            message: format!(
+                "File removal needs attention. Retry cleanup or keep the remaining files. {error}"
+            ),
+            original_directory: self.root.to_string_lossy().into(),
+            destination_directory: self.root.to_string_lossy().into(),
+            can_keep_copies,
+        })
+    }
+
+    fn cleanup(&mut self, state: &Path) -> Result<()> {
+        if !self.files_cleaned {
+            if receipt::directory_identity(&self.root)? != self.root_identity {
+                return Err(CoreError::Storage(
+                    "The removal folder was replaced. Its contents have been preserved.".into(),
+                ));
+            }
+            for (index, (name, identity)) in self.files.iter().enumerate() {
+                receipt::remove_checked(
+                    &self.root,
+                    name,
+                    &quarantine(name, &self.id, index, "remove"),
+                    identity,
+                    |_| Ok(true),
+                )?;
+                checkpoint("removal-cleanup");
+            }
+            let mut subdirs: Vec<PathBuf> = Vec::new();
+            let mut seen_dirs = std::collections::HashSet::new();
+            for (name, _) in &self.files {
+                let mut current = Path::new(name).parent();
+                while let Some(dir) = current {
+                    if dir.as_os_str().is_empty() {
+                        break;
+                    }
+                    if seen_dirs.insert(dir.to_path_buf()) {
+                        subdirs.push(dir.to_path_buf());
+                    }
+                    current = dir.parent();
+                }
+            }
+            subdirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+            for dir in subdirs {
+                let dir_str = dir.to_string_lossy();
+                storage::remove_empty_directory(&self.root, &dir_str)?;
+            }
+            let info_hash = if self.info_hash.is_empty() {
+                &self.torrent_id[..40]
+            } else {
+                self.info_hash.as_str()
+            };
+            let parts = format!(".seedhop-parts/{info_hash}");
+            storage::remove_empty_directory(&self.root, &parts)?;
+            storage::remove_empty_directory(&self.root, ".seedhop-parts")?;
+            self.files_cleaned = true;
+            self.save(state)?;
+        }
+        if let Some(identity) = &self.owned_root {
+            receipt::remove_owned_directory(&self.root, identity, &self.id)?;
+        }
+        Ok(())
+    }
+}
+
+fn saved_layout(state: &Path, id: &str) -> Result<Layout> {
+    let session = durable_session(state)?;
     let torrent = session["torrents"]
         .as_object()
         .and_then(|torrents| {
@@ -368,7 +619,7 @@ fn committed(state: &Path, journal: &Journal) -> Result<bool> {
 }
 
 fn remove_record(state: &Path, id: &str) -> Result<()> {
-    if load(state)?.is_none_or(|journal| journal.id != id) {
+    if load(state)?.is_none_or(|record| record.id() != id) {
         return Err(CoreError::Storage(
             "The recovery record changed. Retry using its current state.".into(),
         ));
@@ -383,7 +634,8 @@ fn remove_record(state: &Path, id: &str) -> Result<()> {
 pub(crate) fn recover(state: &Path) -> Option<StorageRecovery> {
     let journal = match load(state) {
         Ok(None) => return None,
-        Ok(Some(journal)) => journal,
+        Ok(Some(Record::Layout(journal))) => journal,
+        Ok(Some(Record::Removal(removal))) => return removal.recover(state),
         Err(error) => {
             return Some(StorageRecovery {
                 id: "unreadable-recovery-record".into(),
@@ -434,6 +686,15 @@ pub(crate) fn keep_copies(state: &Path, id: &str) -> Result<()> {
         code: "input.there_is_no_pending_cleanup",
         message: "There is no pending cleanup.".into(),
     })?;
+    if let Record::Removal(removal) = &journal
+        && removal.id == id
+    {
+        removal.membership(state)?;
+        return remove_record(state, id);
+    }
+    let Record::Layout(journal) = journal else {
+        return Err(CoreError::Storage("The recovery record changed.".into()));
+    };
     if journal.id != id || journal.version != 1 {
         return Err(CoreError::Validation {
             code: "input.the_recovery_record_changed_refresh_and_try_again",
@@ -450,7 +711,10 @@ pub(crate) struct RecoveryResult {
 }
 
 pub(crate) fn retry(state: &Path, id: &str, keep: bool) -> Result<RecoveryResult> {
-    let active = load(state).ok().flatten().and_then(|journal| {
+    let active = load(state).ok().flatten().and_then(|record| {
+        let Record::Layout(journal) = record else {
+            return None;
+        };
         let committed = committed(state, &journal).ok()?;
         let (layout, identity) = if committed {
             (&journal.destination, &journal.destination_identity)
@@ -463,7 +727,7 @@ pub(crate) fn retry(state: &Path, id: &str, keep: bool) -> Result<RecoveryResult
         Some((journal.torrent_id.clone(), layout.clone()))
     });
     if let Ok(Some(journal)) = load(state)
-        && journal.id != id
+        && journal.id() != id
         && id != "unreadable-recovery-record"
     {
         return Err(CoreError::Validation {
@@ -487,7 +751,7 @@ pub(crate) fn retry(state: &Path, id: &str, keep: bool) -> Result<RecoveryResult
 /// Refuse writes on a replacement active folder. An unavailable extra-copy
 /// folder can wait without preventing the saved active layout from restoring.
 pub(crate) fn ensure_active_root(state: &Path) -> Result<()> {
-    let Some(journal) = load(state).ok().flatten() else {
+    let Some(Record::Layout(journal)) = load(state).ok().flatten() else {
         return Ok(());
     };
     if journal.version != 1 {

@@ -239,6 +239,9 @@ pub(crate) struct ManagedTorrentLocked {
     pub(crate) queued: bool,
     pub(crate) state: ManagedTorrentState,
     pub(crate) only_files: Option<Vec<usize>>,
+    // Retain a peer stream supplied while an initial file check is already in flight
+    // so unpausing mid-check does not start Live with peer_rx = None.
+    pub(crate) pending_peer_rx: parking_lot::Mutex<Option<TorrentPeerStream>>,
 }
 
 #[derive(Default)]
@@ -482,6 +485,16 @@ impl ManagedTorrent {
         self.locked.read().only_files.clone()
     }
 
+    #[cfg(unix)]
+    pub fn opened_file_identities(&self) -> Vec<(PathBuf, (u64, u64, Option<(u64, u32)>))> {
+        match &self.locked.read().state {
+            ManagedTorrentState::Initializing(init) => init.files.opened_file_identities(),
+            ManagedTorrentState::Paused(paused) => paused.files.opened_file_identities(),
+            ManagedTorrentState::Live(live) => live.files.opened_file_identities(),
+            ManagedTorrentState::Error(_) | ManagedTorrentState::None => Vec::new(),
+        }
+    }
+
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {
         f(&self.locked.read().state)
     }
@@ -609,9 +622,13 @@ impl ManagedTorrent {
                 ManagedTorrentState::Initializing(init) => {
                     let init = init.clone();
                     init.clear_pause_request();
+                    if let Some(rx) = peer_rx {
+                        *g.pending_peer_rx.lock() = Some(rx);
+                    }
                     if !init.try_start_check() {
                         return Ok(());
                     }
+                    let peer_rx = g.pending_peer_rx.lock().take();
 
                     let t = t.clone();
                     let span = t.shared().span.clone();
@@ -645,19 +662,50 @@ impl ManagedTorrent {
                                     }
 
                                     let start_paused = g.paused;
+                                    let peer_rx =
+                                        peer_rx.or_else(|| g.pending_peer_rx.lock().take());
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
                                 Err(err) => {
-                                    if init.is_pause_requested() {
+                                    let was_paused_abort = err
+                                        .downcast_ref::<crate::file_ops::InitialCheckPaused>()
+                                        .is_some();
+                                    let mut g = t.locked.write();
+                                    if init.is_pause_requested() || was_paused_abort {
+                                        let peer_rx =
+                                            peer_rx.or_else(|| g.pending_peer_rx.lock().take());
+                                        if was_paused_abort
+                                            && !g.paused
+                                            && !g.queued
+                                            && matches!(
+                                                &g.state,
+                                                ManagedTorrentState::Initializing(_)
+                                            )
+                                        {
+                                            debug!(
+                                                "initial check aborted during pause, restarting unpaused torrent"
+                                            );
+                                            return _start(
+                                                &t,
+                                                peer_rx,
+                                                false,
+                                                session,
+                                                Some(g),
+                                                token,
+                                            );
+                                        }
+                                        if let Some(rx) = peer_rx {
+                                            *g.pending_peer_rx.lock() = Some(rx);
+                                        }
                                         debug!("initial check paused");
                                         t.state_change_notify.notify_waiters();
                                         return Ok(());
                                     }
 
                                     let result = anyhow::anyhow!("{:?}", err);
-                                    t.locked.write().state = ManagedTorrentState::Error(err);
+                                    g.state = ManagedTorrentState::Error(err);
                                     t.state_change_notify.notify_waiters();
                                     Err(result)
                                 }
@@ -762,6 +810,7 @@ impl ManagedTorrent {
     /// Pause the torrent if it's live.
     pub(crate) fn pause(&self) -> anyhow::Result<()> {
         let mut g = self.locked.write();
+        *g.pending_peer_rx.lock() = None;
         match &g.state {
             ManagedTorrentState::Live(live) => {
                 let paused = live.pause()?;

@@ -341,7 +341,50 @@ impl Engine {
                 message: "Unknown details section".into(),
             });
         }
-        let torrent = self.handle(&id)?;
+        let torrent = match self.handle(&id) {
+            Ok(torrent) => torrent,
+            Err(error) => {
+                if let Some(saved) = self.unavailable_transfer(&id) {
+                    let v2_hash = saved.saved["info_hash_v2"].as_str().map(str::to_owned);
+                    let v1_hash = saved.saved["info_hash"].as_str().map(str::to_owned);
+                    let format = if v2_hash.is_some() {
+                        if v1_hash.is_some() { "hybrid" } else { "v2" }
+                    } else {
+                        "v1"
+                    }
+                    .to_owned();
+                    let (session_downloaded, session_uploaded, seeding_seconds) = self
+                        .accounting
+                        .lock()
+                        .unwrap()
+                        .entries
+                        .get(&id)
+                        .map(|t| (t.session_downloaded, t.session_uploaded, t.seeding_seconds))
+                        .unwrap_or((0, 0, None));
+                    return Ok(TorrentDetails {
+                        torrent_id: id,
+                        instance_id: self.instance_id.clone(),
+                        observed_at: now(),
+                        section,
+                        format,
+                        private: false,
+                        v1_hash,
+                        v2_hash,
+                        dht: false,
+                        pex: false,
+                        local_discovery: false,
+                        session_downloaded,
+                        session_uploaded,
+                        seeding_seconds,
+                        peers: Vec::new(),
+                        trackers: Vec::new(),
+                        events: Vec::new(),
+                        piece_map: None,
+                    });
+                }
+                return Err(error);
+            }
+        };
         self.sample_accounting();
         let (format, private, v1_hash, v2_hash) = torrent
             .with_metadata(|m| {

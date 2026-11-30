@@ -171,11 +171,11 @@ async fn multifile_download_verifies_bytes_and_respects_paused_start() {
             let peers = down
                 .torrent_details(id.clone(), "peers".into(), false)
                 .unwrap();
-            if peers
-                .peers
-                .iter()
-                .any(|p| p.encrypted == Some(false) && p.transport.as_deref() == Some("tcp"))
-            {
+            if peers.peers.iter().any(|p| {
+                p.encrypted == Some(false)
+                    && p.transport.as_deref() == Some("tcp")
+                    && p.client.as_deref() == Some(concat!("SeedHop/", env!("CARGO_PKG_VERSION")))
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -252,4 +252,85 @@ async fn multifile_download_verifies_bytes_and_respects_paused_start() {
     seed.shutdown().await.unwrap();
     tracker_task.abort();
     relay_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unpause_during_initial_check_and_upload_limit_download_complete() {
+    let seed_state = tempfile::tempdir().unwrap();
+    let seed_files = tempfile::tempdir().unwrap();
+    let down_state = tempfile::tempdir().unwrap();
+    let down_files = tempfile::tempdir().unwrap();
+    // Large enough to keep initial check busy for a moment and exercise pipelined pieces.
+    let content: Vec<u8> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+    std::fs::write(seed_files.path().join("payload.bin"), &content).unwrap();
+
+    let tracker = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let announce = format!("http://{}/announce", tracker.local_addr().unwrap());
+    let mut bytes = format!("d8:announce{}:{}", announce.len(), announce).into_bytes();
+    bytes.extend_from_slice(&seedhop_core::adapter::create_fixture("payload.bin", &content)[1..]);
+
+    let seed = Engine::open(config(seed_state.path(), seed_files.path()))
+        .await
+        .unwrap();
+    let seed_port = seed.snapshot().unwrap().listen_port;
+    let tracker_task = tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = tracker.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = socket.read(&mut request).await;
+            let mut body = b"d8:intervali1e5:peers6:".to_vec();
+            body.extend_from_slice(&[127, 0, 0, 1]);
+            body.extend_from_slice(&seed_port.to_be_bytes());
+            body.push(b'e');
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        }
+    });
+
+    seed.add(
+        bytes.clone(),
+        seed_files.path().to_string_lossy().into(),
+        vec![0],
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    wait_finished(&seed).await;
+
+    // Pre-write corrupted bytes on downloader so initial_check performs real piece hashing.
+    std::fs::write(
+        down_files.path().join("payload.bin"),
+        vec![0u8; content.len()],
+    )
+    .unwrap();
+    let down = Engine::open(config(down_state.path(), down_files.path()))
+        .await
+        .unwrap();
+    // Apply strict upload limit to verify reader does not stall download.
+    down.set_limits(0, 1024).await.unwrap();
+    // Add paused (peer_rx = None initially), then immediately unpause while still Initializing/Checking!
+    let id = down
+        .add(
+            bytes,
+            down_files.path().to_string_lossy().into(),
+            vec![0],
+            true,
+            true,
+        )
+        .await
+        .unwrap();
+    down.set_paused(id, false).await.unwrap();
+    wait_finished(&down).await;
+    assert_eq!(
+        std::fs::read(down_files.path().join("payload.bin")).unwrap(),
+        content
+    );
+    down.shutdown().await.unwrap();
+    seed.shutdown().await.unwrap();
+    tracker_task.abort();
 }

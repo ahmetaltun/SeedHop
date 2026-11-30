@@ -233,8 +233,13 @@ impl PieceTracker {
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
-        let my_avg = req.peer_avg_time?;
-        let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
+        let min_elapsed = match req.peer_avg_time {
+            Some(my_avg) => Duration::from_secs_f64(
+                my_avg.max(Duration::from_millis(100)).as_secs_f64() * threshold,
+            ),
+            // Allow newly connected or sub-millisecond peers to rescue stalled pieces.
+            None => Duration::from_secs(30),
+        };
 
         // Find the slowest piece from another peer that exceeds threshold
         // and that the stealing peer actually has (can download)
@@ -366,7 +371,11 @@ impl PieceTracker {
         file_infos: &FileInfos,
         new_only_files: &HashSet<usize>,
     ) -> anyhow::Result<crate::chunk_tracker::HaveNeededSelected> {
-        self.chunks.update_only_files(file_infos, new_only_files)
+        let inflight = &self.inflight;
+        self.chunks
+            .update_only_files_with_inflight(file_infos, new_only_files, |piece| {
+                inflight.contains_key(&piece)
+            })
     }
 
     /// Update per-file have bytes when a piece completes. Returns remaining bytes for the file.

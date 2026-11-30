@@ -1,8 +1,9 @@
 name: Release
 
 on:
-  push:
-    tags: ['v*']
+  workflow_run:
+    workflows: [Release tag]
+    types: [completed]
   workflow_dispatch:
     inputs:
       tag:
@@ -14,15 +15,46 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ inputs.tag || github.event.workflow_run.display_title }}
   cancel-in-progress: false
 
 jobs:
+  verify:
+    if: >-
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.tag.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve release tag on master
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.event.workflow_run.display_title }}
+          SIGNAL_COMMIT: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          commit=$(git rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")
+          [[ -z "$SIGNAL_COMMIT" || "$commit" == "$SIGNAL_COMMIT" ]]
+          git merge-base --is-ancestor "$commit" HEAD
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   package:
+    needs: verify
+    # Restrict this environment to master and keep the signing secrets here.
+    environment: release-signing
     runs-on: macos-15
     timeout-minutes: 140
     env:
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.workflow_run.display_title }}
       BUILD_NUMBER: ${{ github.run_number }}
       GH_TOKEN: ${{ github.token }}
       PYTHONUNBUFFERED: '1'
@@ -30,7 +62,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.verify.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -48,7 +80,7 @@ jobs:
           import os, sys
           sys.path.insert(0, 'scripts')
           import release
-          if getattr(release, 'PHASES', None) != ('build', 'dmg', 'app', 'finalize'):
+          if not hasattr(release, 'PHASE_SECRETS'):
               raise SystemExit('This tag contains the old release scripts. Tag the updated pipeline commit before running this workflow.')
           release.preflight(os.environ['RELEASE_TAG'], os.environ['BUILD_NUMBER'])
           PY
@@ -69,11 +101,8 @@ jobs:
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: python3 -u scripts/release.py --phase build --tag "$RELEASE_TAG" --build-number "$BUILD_NUMBER"
       - name: Save compiled dependencies before notarization
         if: always() && steps.build-cache.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
@@ -85,6 +114,9 @@ jobs:
             target
             .cache/sparkle
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
+      - name: Install pinned DMG dependencies
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmg.txt
       - name: Create, sign, notarize, and verify DMG
         timeout-minutes: 65
         env:
@@ -94,29 +126,15 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
-        run: |
-          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmg.txt
-          python3 -u scripts/release.py --phase dmg --tag "$RELEASE_TAG" --build-number "$BUILD_NUMBER"
+        run: python3 -u scripts/release.py --phase dmg --tag "$RELEASE_TAG" --build-number "$BUILD_NUMBER"
       - name: Staple and verify app using the DMG submission
         timeout-minutes: 10
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: python3 -u scripts/release.py --phase app --tag "$RELEASE_TAG" --build-number "$BUILD_NUMBER"
       - name: Create signed ZIP, appcast, and checksums
         timeout-minutes: 10
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
         run: python3 -u scripts/release.py --phase finalize --tag "$RELEASE_TAG" --build-number "$BUILD_NUMBER"
@@ -139,19 +157,30 @@ jobs:
           retention-days: 7
 
   draft:
-    needs: package
+    needs: [verify, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      RELEASE_TAG: ${{ inputs.tag || github.event.workflow_run.display_title }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-assets
           path: release-assets
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/master
+          path: provenance
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Confirm the tag still identifies the packaged commit
+        env:
+          VERIFIED_COMMIT: ${{ needs.verify.outputs.commit }}
+        run: |
+          test "$(git -C provenance rev-parse --verify "refs/tags/${RELEASE_TAG}^{commit}")" = "$VERIFIED_COMMIT"
       - name: Create or refresh draft only
         run: |
           python3 - <<'PY'

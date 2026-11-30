@@ -124,6 +124,25 @@ import SwiftUI
             store.fileOperation = nil
         }
 
+        try await check("Disconnected startup and exiting helper error still confirm exit before update") {
+            let (store, _) = library()
+            store.connected = false
+            store.backgroundEnabled = false
+            try expect(store.canPrepareForUpdate,"Update blocked when disconnected")
+            let ready = await store.prepareForUpdate(unregisterAgent:{},waitForExit:{ pid in
+                try expect(pid == 42,"Missing PID on disconnected update")
+            })
+            try expect(ready && store.updatePrepared,"Disconnected update did not complete")
+
+            let exitingTransport = UXTransport(); exitingTransport.torrents = PreviewFixtures.torrents
+            var waitedPID: Int32?
+            let exitStore = LibraryStore(client:exitingTransport, waitForHelperExit:{ pid in waitedPID = pid })
+            exitStore.connected = true
+            exitingTransport.failShutdownWithPID = 77
+            let failedReady = await exitStore.prepareForUpdate(unregisterAgent:{},waitForExit:nil)
+            try expect(!failedReady && waitedPID == 77,"Post-teardown helper exit did not await helper PID")
+        }
+
         try await check("Update shutdown preserves transfer intent and waits for process exit before unregistering") {
             let (store, peer) = library(); store.backgroundEnabled = false
             let original = store.torrents
@@ -1227,7 +1246,8 @@ import SwiftUI
     private static let magnet = "magnet:?xt=urn:btih:"+String(repeating:"a",count:40)
     private static func library() -> (LibraryStore, UXTransport) {
         let peer = UXTransport(); peer.torrents = PreviewFixtures.torrents
-        let store = LibraryStore(client:peer); store.torrents = peer.torrents; store.connected = true; store.completionNotifications = false
+        let store = LibraryStore(client:peer, waitForHelperExit:{ pid in try expect(pid == 42,"Wrong fixture helper PID") })
+        store.torrents = peer.torrents; store.connected = true; store.completionNotifications = false
         return (store,peer)
     }
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) throws {
@@ -1266,6 +1286,7 @@ import SwiftUI
     var stopped = false
     var failConnect = false
     var missingDetails = false
+    var failShutdownWithPID: Int32?
     var instanceId = "fixture"
     var savedNetworkPolicy = NetworkPolicy()
     var activeNetworkPolicy = NetworkPolicy()
@@ -1281,6 +1302,9 @@ import SwiftUI
         if captureNativeRequests { UXSelfTest.nativeRequests.append(request) }
         if hold.contains(request.command) {
             return try await withCheckedThrowingContinuation { pending.append(Pending(request:request,continuation:$0)) }
+        }
+        if request.command == "shutdown", let pid = failShutdownWithPID {
+            throw HelperExitingError(message:EngineMessage(code:"engine.failed",diagnostic:"Controlled teardown error"),processID:pid)
         }
         return reply(to:request)
     }
@@ -1305,7 +1329,8 @@ import SwiftUI
             details.instanceId = "fixture"
             return EngineReply(details:details)
         case "reannounce": return EngineReply(reannounce:ReannounceSummary(scheduled:1,alreadyPending:0,unavailable:0))
-        case "shutdown": stopped = true; return EngineReply(stoppedProcessID:42)
+        case "shutdown":
+            stopped = true; return EngineReply(stoppedProcessID:42)
         case "limits":
             normalDownloadLimit = request.downloadLimit ?? normalDownloadLimit
             normalUploadLimit = request.uploadLimit ?? normalUploadLimit

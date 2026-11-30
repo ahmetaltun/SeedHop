@@ -15,8 +15,16 @@ struct NetworkPrivacySettings: View {
     private var selected: NetworkInterface? { choices.first { $0.name == selection } }
     private var canSave: Bool {
         loaded && !store.savingStatisticsRetention && !store.savingNetwork && !store.switching && !store.hasFileOperation && !store.showImport
-            && !store.savingEncryption && !store.savingSchedule && !store.savingBandwidth && !store.savingQueue
+            && !store.savingEncryption && !store.savingSchedule && !store.savingBandwidth && !store.savingQueue && store.busyTransfers.isEmpty
             && (selection.isEmpty || (selected != nil && !dnsServer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty))
+    }
+
+    private func syncFormIfNeeded() {
+        guard !loaded, let info = store.networkInfo else { return }
+        selection = info.saved?.interface?.name ?? ""
+        dnsServer = info.saved?.dnsServer ?? ""
+        allowLocalNetwork = info.saved?.allowLocalNetwork ?? false
+        loaded = true
     }
 
     var body: some View {
@@ -76,12 +84,11 @@ struct NetworkPrivacySettings: View {
         .overlay(RoundedRectangle(cornerRadius:11).stroke(Design.line))
         .task {
             await store.refreshNetworkInfo()
-            if let info = store.networkInfo {
-                selection = info.saved?.interface?.name ?? ""; dnsServer = info.saved?.dnsServer ?? ""; allowLocalNetwork = info.saved?.allowLocalNetwork ?? false; loaded = true
-            }
+            syncFormIfNeeded()
             while !Task.isCancelled {
                 do { try await Task.sleep(for:.seconds(2)) } catch { break }
                 await store.refreshNetworkInfo()
+                syncFormIfNeeded()
             }
         }
     }
