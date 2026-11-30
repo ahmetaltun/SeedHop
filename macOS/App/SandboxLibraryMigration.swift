@@ -110,10 +110,14 @@ enum SandboxLibraryMigration {
         let settings = try readFile(original, "connection-settings.json")
         if let settings {
             let value = try JSONSerialization.jsonObject(with: settings) as? [String: Any]
-            guard let version = value?["version"] as? Int, [1, 2, 4].contains(version) else { throw Failure.invalidLibrary }
+            guard let version = value?["version"] as? Int, [1, 2, 4].contains(version),
+                  value?["network_policy_pending"] as? Bool != true else { throw Failure.invalidLibrary }
             if version == 4 {
                 guard value?["remember_statistics"] is Bool, value?["network_policy_required"] is Bool,
                       value?["statistics_clear_pending"] as? Bool != true else { throw Failure.invalidLibrary }
+            }
+            if version == 2 || value?["network_policy_required"] as? Bool == true {
+                guard try readFile(original, "network-policy.json") != nil else { throw Failure.invalidLibrary }
             }
         }
         let id = UUID().uuidString
@@ -124,12 +128,14 @@ enum SandboxLibraryMigration {
         }
         let receipt = Receipt(id:id,source:source.standardizedFileURL.path,stage:".migration-\(id)",
                               connectionSettings:settings,downloadDirectory:previousDefault)
-        let stage = try SandboxStorage.container.appendingPathComponent(receipt.stage,isDirectory:true)
+        let container = try SandboxStorage.container
+        try FileManager.default.createDirectory(at: container, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let stage = container.appendingPathComponent(receipt.stage,isDirectory:true)
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var recoveryRecorded = false
         defer { if !recoveryRecorded { try? FileManager.default.removeItem(at:stage) } }
         let output = try directory(stage); defer { close(output) }
-        let allowed = Set(["connection-settings.json", "network-policy.json", "limits.json", "queue.json", "statistics.json", "schedule.json", "alternative-limits.json"])
+        let allowed = Set(["connection-settings.json", "network-policy.json", "limits.json", "queue.json", "statistics.json", "schedule.json", "alternative-limits.json", "storage-ownership.json"])
         var total = 0
         for name in try FileManager.default.contentsOfDirectory(atPath: source.path).sorted() {
             if ["engine.lock", "run-intent.json", ".DS_Store"].contains(name) { continue }
@@ -149,6 +155,7 @@ enum SandboxLibraryMigration {
         let names = try FileManager.default.contentsOfDirectory(atPath: source.appendingPathComponent("session").path)
         guard names.count <= 10000 else { throw Failure.invalidLibrary }
         for name in names.sorted() {
+            if name == ".DS_Store" { continue }
             let metadata = name.range(of: "^[0-9a-fA-F]{40,64}\\.(torrent|bitv)$", options: .regularExpression) != nil
             guard name == "session.json" || metadata, let bytes = try readFile(session, name) else { throw Failure.invalidLibrary }
             total += bytes.count; guard total <= 256 * 1024 * 1024 else { throw Failure.invalidLibrary }
@@ -177,20 +184,27 @@ enum SandboxLibraryMigration {
               UUID(uuidString: receipt.id) != nil, receipt.stage == ".migration-\(receipt.id)" else { throw Failure.invalidLibrary }
         let current = try readFile(original, "connection-settings.json")
         guard current == (try barrier(receipt.id)) || current == receipt.connectionSettings else { throw Failure.invalidLibrary }
-        let target = try SandboxStorage.library
-        if FileManager.default.fileExists(atPath: target.path) {
-            let migrated = try directory(target); defer { close(migrated) }
-            let migratedLease = try lease(migrated, create: true); defer { close(migratedLease) }
-            guard try readFile(migrated, receiptName) == bytes else { throw Failure.invalidLibrary }
-            if let settings = try readFile(migrated, "connection-settings.json"), settings != (try barrier(receipt.id)) {
-                try writeFile(migrated, "sandbox-rollback-settings.json", settings)
+        let archiveCopy = { (copyURL: URL, archiveName: String) throws in
+            let copied = try directory(copyURL); defer { close(copied) }
+            let copiedLease = try lease(copied, create: true); defer { close(copiedLease) }
+            guard try readFile(copied, receiptName) == bytes else { throw Failure.invalidLibrary }
+            if let settings = try readFile(copied, "connection-settings.json"), settings != (try barrier(receipt.id)) {
+                try writeFile(copied, "sandbox-rollback-settings.json", settings)
             }
-            // Disable the migrated reader before re-enabling the original reader.
-            try writeFile(migrated, "connection-settings.json", barrier(receipt.id))
-            let archived = try SandboxStorage.container.appendingPathComponent("Library-rollback-\(receipt.id)")
-            guard renamex_np(target.path, archived.path, UInt32(RENAME_EXCL)) == 0 else { throw Failure.io }
+            // Disable the migrated copy before archiving or re-enabling the original reader.
+            try writeFile(copied, "connection-settings.json", barrier(receipt.id))
+            let archived = try SandboxStorage.container.appendingPathComponent(archiveName)
+            guard renamex_np(copyURL.path, archived.path, UInt32(RENAME_EXCL)) == 0 else { throw Failure.io }
             let parent = try directory(SandboxStorage.container); defer { close(parent) }
             guard fsync(parent) == 0 else { throw Failure.io }
+        }
+        let target = try SandboxStorage.library
+        if FileManager.default.fileExists(atPath: target.path) {
+            try archiveCopy(target, "Library-rollback-\(receipt.id)")
+        }
+        let stage = try SandboxStorage.container.appendingPathComponent(receipt.stage, isDirectory: true)
+        if FileManager.default.fileExists(atPath: stage.path) {
+            try archiveCopy(stage, "Library-rollback-stage-\(receipt.id)")
         }
         if let settings = receipt.connectionSettings { try writeFile(original, "connection-settings.json", settings) }
         else { guard unlinkat(original, "connection-settings.json", 0) == 0 || errno == ENOENT else { throw Failure.io } }

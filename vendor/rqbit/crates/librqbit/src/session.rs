@@ -441,6 +441,8 @@ impl Default for DhtSessionConfig {
 pub struct SessionOptions {
     pub peer_encryption: crate::EncryptionPolicy,
     pub restore_queued: bool,
+    /// Let the application validate and restore each library entry independently.
+    pub defer_restore: bool,
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
     pub dht: Option<DhtSessionConfig>,
@@ -517,6 +519,7 @@ impl Default for SessionOptions {
         Self {
             peer_encryption: Default::default(),
             restore_queued: false,
+            defer_restore: false,
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             block_local_network: false,
@@ -632,6 +635,7 @@ impl Session {
                 bail!("proxy coverage is not verified with protected network policy");
             }
             let restore_queued = opts.restore_queued;
+            let defer_restore = opts.defer_restore;
             let peer_id = opts
                 .peer_id
                 .unwrap_or_else(|| generate_azereus_style(*b"rQ", crate_version!()));
@@ -831,6 +835,8 @@ impl Session {
                 };
                 builder
                     .user_agent(&client_name_and_version)
+                    .connect_timeout(Duration::from_secs(15))
+                    .timeout(Duration::from_secs(30))
                     .build()
                     .context("error building HTTP(S) client")?
             };
@@ -978,7 +984,7 @@ impl Session {
                 }
             }
 
-            if let Some(persistence) = session.persistence.as_ref() {
+            if let Some(persistence) = session.persistence.as_ref().filter(|_| !defer_restore) {
                 info!("will use {persistence:?} for session persistence");
 
                 let mut ps = persistence.stream_all().await?;
@@ -1704,6 +1710,7 @@ impl Session {
                     queued: opts.queued,
                     state: ManagedTorrentState::Initializing(initializing),
                     only_files,
+                    pending_peer_rx: parking_lot::Mutex::new(None),
                 }),
                 state_change_notify: Notify::new(),
                 shared: minfo,
@@ -1797,6 +1804,39 @@ impl Session {
         }
     }
 
+    /// Restore the validated bytes with the original preferences and numeric ID.
+    pub async fn restore_saved(
+        self: &Arc<Self>,
+        id: TorrentId,
+        bytes: Bytes,
+        queued: bool,
+    ) -> anyhow::Result<()> {
+        let store = self
+            .persistence
+            .as_ref()
+            .context("library storage is unavailable")?;
+        let saved = store.get(id).await?;
+        let (torrent, mut options) = saved.into_verified_local(bytes)?;
+        options.preferred_id = Some(id);
+        options.queued |= queued;
+        anyhow::ensure!(
+            matches!(
+                self.add_torrent(torrent, Some(options)).await?,
+                AddTorrentResponse::Added(..)
+            ),
+            "duplicate saved torrent identity"
+        );
+        Ok(())
+    }
+
+    pub async fn forget_saved(&self, id: TorrentId) -> anyhow::Result<()> {
+        self.persistence
+            .as_ref()
+            .context("library storage is unavailable")?
+            .delete(id)
+            .await
+    }
+
     pub async fn delete(&self, id: TorrentIdOrHash, delete_files: bool) -> anyhow::Result<()> {
         let id = match id {
             TorrentIdOrHash::Id(id) => id,
@@ -1814,6 +1854,14 @@ impl Session {
                 })
                 .context("no such torrent in db")?,
         };
+        if let Some(p) = self.persistence.as_ref() {
+            if let Err(e) = p.delete(id).await {
+                return Err(e).context("error deleting torrent from persistence database");
+            } else {
+                debug!(?id, "deleted torrent from persistence database")
+            }
+        }
+
         let removed = self
             .db
             .write()
@@ -1849,14 +1897,6 @@ impl Session {
                     .storage_factory
                     .create(removed.shared(), &metadata)
             });
-
-        if let Some(p) = self.persistence.as_ref() {
-            if let Err(e) = p.delete(id).await {
-                return Err(e).context("error deleting torrent from persistence database");
-            } else {
-                debug!(?id, "deleted torrent from persistence database")
-            }
-        }
 
         match (storage, delete_files) {
             (Err(e), true) => return Err(e).context("torrent deleted, but could not delete files"),

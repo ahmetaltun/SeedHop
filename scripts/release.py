@@ -26,6 +26,14 @@ REPOSITORY = "ahmetaltun/SeedHop"
 SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
 SECRETS = ("APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_ID", "APPLE_PASSWORD",
            "APPLE_SIGNING_IDENTITY", "APPLE_TEAM_ID", "SPARKLE_PRIVATE_KEY")
+SIGNING = ("APPLE_CERTIFICATE", "APPLE_CERTIFICATE_PASSWORD", "APPLE_SIGNING_IDENTITY", "APPLE_TEAM_ID")
+PHASE_SECRETS = {
+    "build": SIGNING,
+    "dmg": (*SIGNING, "APPLE_ID", "APPLE_PASSWORD"),
+    "app": ("APPLE_TEAM_ID",),
+    "finalize": ("APPLE_TEAM_ID", "SPARKLE_PRIVATE_KEY"),
+    "all": SECRETS,
+}
 
 
 class ToolError(RuntimeError):
@@ -38,10 +46,14 @@ def run(*command, input=None, sensitive=False, stream=False, timeout=300, heartb
     if sensitive and stream:
         raise ValueError("Credential-bearing commands cannot stream raw output")
     arguments = list(map(str, command))
+    child_env = os.environ.copy()
+    if arguments[0] != "gh":
+        child_env.pop("GH_TOKEN", None)
+        child_env.pop("GITHUB_TOKEN", None)
     started = time.monotonic()
     try:
         if heartbeat:
-            with subprocess.Popen(arguments, cwd=ROOT, stdin=subprocess.PIPE,
+            with subprocess.Popen(arguments, cwd=ROOT, env=child_env, stdin=subprocess.PIPE,
                                   stdout=None if stream else subprocess.PIPE,
                                   stderr=None if stream else subprocess.PIPE,
                                   start_new_session=True) as process:
@@ -59,7 +71,7 @@ def run(*command, input=None, sensitive=False, stream=False, timeout=300, heartb
                         pending_input = None
                         print(f"{heartbeat}: still running ({int(time.monotonic() - started)}s)", flush=True)
         else:
-            result = subprocess.run(arguments, cwd=ROOT, input=input, timeout=timeout,
+            result = subprocess.run(arguments, cwd=ROOT, env=child_env, input=input, timeout=timeout,
                                     stdout=None if stream else subprocess.PIPE,
                                     stderr=None if stream else subprocess.PIPE)
     except subprocess.TimeoutExpired:
@@ -91,19 +103,28 @@ def validate_tag(tag, version):
         raise ValueError(f"Tag must match workspace version: v{version}")
 
 
-def validate_secrets(environ):
-    missing = [name for name in SECRETS if not environ.get(name, "").strip()]
+def validate_secrets(environ, phase="all"):
+    required = PHASE_SECRETS[phase]
+    missing = [name for name in required if not environ.get(name, "").strip()]
     if missing: raise ValueError("Missing secrets: " + ", ".join(missing))
-    identity, team = environ["APPLE_SIGNING_IDENTITY"], environ["APPLE_TEAM_ID"]
+    team = environ["APPLE_TEAM_ID"]
     if not re.fullmatch(r"[A-Z0-9]{10}", team): raise ValueError("Invalid APPLE_TEAM_ID")
-    if not identity.startswith("Developer ID Application:") or not identity.endswith(f"({team})"):
-        raise ValueError("APPLE_SIGNING_IDENTITY must be Developer ID Application for APPLE_TEAM_ID")
+    certificate = None
+    if "APPLE_CERTIFICATE" in required:
+        identity = environ["APPLE_SIGNING_IDENTITY"]
+        if not identity.startswith("Developer ID Application:") or not identity.endswith(f"({team})"):
+            raise ValueError("APPLE_SIGNING_IDENTITY must be Developer ID Application for APPLE_TEAM_ID")
+        try:
+            certificate = base64.b64decode("".join(environ["APPLE_CERTIFICATE"].split()), validate=True)
+        except ValueError:
+            raise ValueError("Certificate must be valid base64") from None
+        if not certificate: raise ValueError("APPLE_CERTIFICATE is empty")
+    if "SPARKLE_PRIVATE_KEY" not in required:
+        return certificate
     try:
-        certificate = base64.b64decode("".join(environ["APPLE_CERTIFICATE"].split()), validate=True)
         seed = base64.b64decode(environ["SPARKLE_PRIVATE_KEY"].strip(), validate=True)
     except ValueError:
-        raise ValueError("Certificate and Sparkle private key must be valid base64") from None
-    if not certificate: raise ValueError("APPLE_CERTIFICATE is empty")
+        raise ValueError("Sparkle private key must be valid base64") from None
     if len(seed) != 32: raise ValueError("SPARKLE_PRIVATE_KEY must be a Sparkle-generated 32-byte seed in base64")
     # macOS's system LibreSSL cannot decode Ed25519 keys. CryptoKit is part of macOS.
     (ROOT / ".cache/swift").mkdir(parents=True, exist_ok=True)
@@ -122,7 +143,10 @@ def preflight(tag, number):
     commit = run("git", "rev-parse", f"refs/tags/{tag}^{{commit}}").decode().strip()
     if run("git", "rev-parse", "HEAD").decode().strip() != commit:
         raise ValueError("Checkout must point to the requested tag")
-    run("git", "merge-base", "--is-ancestor", commit, "origin/master")
+    try:
+        run("git", "merge-base", "--is-ancestor", commit, "origin/master")
+    except subprocess.CalledProcessError as error:
+        raise ValueError("Release commit must be an ancestor of origin/master") from error
     releases = json.loads(run("gh", "api", f"repos/{REPOSITORY}/releases", "--paginate", "--slurp"))
     for release in (item for page in releases for item in page):
         if release["tag_name"] == tag and not release["draft"]:
@@ -154,6 +178,7 @@ def signing_keychain(directory, certificate, environ):
         run("security", "list-keychains", "-d", "user", "-s", keychain, *old_search)
         run("security", "import", p12, "-k", keychain, "-P", environ["APPLE_CERTIFICATE_PASSWORD"],
             "-T", "/usr/bin/codesign", "-T", "/usr/bin/security", sensitive=True)
+        p12.unlink()
         run("security", "set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", password,
             keychain, sensitive=True)
         identities = run("security", "find-identity", "-v", "-p", "codesigning", keychain).decode()
@@ -285,29 +310,34 @@ def load_state(path, app, phase, commit, number):
 
 
 def package(tag, number, output, phase="all"):
-    if phase == "all":
-        for part in PHASES:
-            package(tag, number, output, part)
-        return
+    # Pass credentials explicitly. Build scripts and their children inherit no signing secrets.
+    credentials = {name: os.environ.pop(name) for name in SECRETS if name in os.environ}
+    try:
+        phases = PHASES if phase == "all" else (phase,)
+        for part in phases:
+            package_phase(tag, number, output, part, credentials)
+    finally:
+        os.environ.update(credentials)
+
+
+def package_phase(tag, number, output, phase, credentials):
     started = time.monotonic()
     print(f"Starting release stage: {phase}", flush=True)
     version, commit = preflight(tag, number)
-    certificate = validate_secrets(os.environ)
+    certificate = validate_secrets(credentials, phase)
+    team = credentials["APPLE_TEAM_ID"]
     app = ROOT / ".build/SeedHop.app"
     state_path = ROOT / ".build/release-state.json"
     if phase == "build":
         if output.exists() and any(output.iterdir()):
             raise ValueError("Release output directory must be empty")
         output.mkdir(parents=True, exist_ok=True)
-        state = dict(commit=commit, buildNumber=number)
+        state = dict(commit=commit, buildNumber=number, signingIdentity=credentials["APPLE_SIGNING_IDENTITY"])
     else:
         state = load_state(state_path, app, phase, commit, number)
-    identity = os.environ["APPLE_SIGNING_IDENTITY"]
     with tempfile.TemporaryDirectory(prefix="seedhop-release-") as temporary:
         directory = pathlib.Path(temporary)
-        private_key = directory / "sparkle.key"
-        private_key.write_text(os.environ["SPARKLE_PRIVATE_KEY"].strip()); private_key.chmod(0o600)
-        signing = signing_keychain(directory, certificate, os.environ) if phase in ("build", "dmg") else contextlib.nullcontext()
+        signing = signing_keychain(directory, certificate, credentials) if phase in ("build", "dmg") else contextlib.nullcontext()
         with signing:
             if phase == "build":
                 print("Signing identity imported; building optimized app", flush=True)
@@ -315,9 +345,9 @@ def package(tag, number, output, phase="all"):
                 app = ROOT / ".build/SeedHop.app"
                 if app.exists():
                     shutil.rmtree(app)
-                run("python3", "-u", "scripts/build.py", "--release", "--sandbox", "--sandbox-team-id", os.environ["APPLE_TEAM_ID"], "--identity", identity, "--build-number", number,
+                run("python3", "-u", "scripts/build.py", "--release", "--sandbox", "--sandbox-team-id", team, "--identity", credentials["APPLE_SIGNING_IDENTITY"], "--build-number", number,
                     stream=True, timeout=2400, heartbeat="Optimized native build")
-                verify_app(app, os.environ["APPLE_TEAM_ID"])
+                verify_app(app, team)
                 print("Nested signatures, entitlements, timestamps, and architecture verified", flush=True)
             elif phase == "app":
                 # The DMG submission already generated this app's ticket.
@@ -325,7 +355,7 @@ def package(tag, number, output, phase="all"):
                 # or re-signing either the app or the already verified DMG.
                 stapler("staple", app)
                 stapler("validate", app)
-                verify_app(app, os.environ["APPLE_TEAM_ID"])
+                verify_app(app, team)
                 run("spctl", "--assess", "--type", "execute", "--verbose=4", app)
                 print("App ticket from DMG submission stapled and verified; no second upload required", flush=True)
                 state["appSubmission"] = state["dmgSubmission"]
@@ -333,13 +363,13 @@ def package(tag, number, output, phase="all"):
                 dmg = output / f"SeedHop-{version}-arm64.dmg"
                 run("python3", "-u", "scripts/dmg.py", "--app", app, "--output", dmg,
                     stream=True, timeout=600, heartbeat="Creating branded installer")
-                run("codesign", "--force", "--timestamp", "--sign", identity, dmg)
-                dmg_submission = notarize(dmg, os.environ, output)
+                run("codesign", "--force", "--timestamp", "--sign", credentials["APPLE_SIGNING_IDENTITY"], dmg)
+                dmg_submission = notarize(dmg, credentials, output)
                 stapler("staple", dmg)
                 stapler("validate", dmg)
                 run("codesign", "--verify", "--strict", dmg)
                 run("spctl", "--assess", "--type", "open", "--context", "context:primary-signature", dmg)
-                verify_dmg(dmg, app, os.environ["APPLE_TEAM_ID"])
+                verify_dmg(dmg, app, team)
                 print("DMG ticket, mounted app, and installer layout verified", flush=True)
                 state["dmgSubmission"] = dmg_submission
             else:
@@ -352,6 +382,9 @@ def package(tag, number, output, phase="all"):
                 archive = updates / f"SeedHop-{version}-arm64.zip"
                 run("ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, archive)
                 distribution = sparkle.distribution()
+                private_key = directory / "sparkle.key"
+                with os.fdopen(os.open(private_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as key_file:
+                    key_file.write(credentials["SPARKLE_PRIVATE_KEY"].strip())
                 run(distribution / "bin/generate_appcast", "--ed-key-file", private_key, "--maximum-deltas", "0",
                     "--download-url-prefix", f"https://github.com/{REPOSITORY}/releases/download/{tag}/",
                     "--link", f"https://github.com/{REPOSITORY}/releases/tag/{tag}", updates, sensitive=True)
@@ -366,7 +399,7 @@ def package(tag, number, output, phase="all"):
                 # Verify the exact extracted update payload, rather than only the build directory.
                 extracted = directory / "extracted"; extracted.mkdir()
                 run("ditto", "-x", "-k", archive, extracted)
-                verify_app(extracted / "SeedHop.app", os.environ["APPLE_TEAM_ID"])
+                verify_app(extracted / "SeedHop.app", team)
                 stapler("validate", extracted / "SeedHop.app")
                 run("spctl", "--assess", "--type", "execute", extracted / "SeedHop.app")
                 if bundle_manifest(extracted / "SeedHop.app") != bundle_manifest(app):
@@ -375,7 +408,7 @@ def package(tag, number, output, phase="all"):
                 shutil.copy2(appcast, output / "appcast.xml")
                 metadata = dict(version=version, buildNumber=number, commit=commit, tag=tag,
                                 architecture="arm64", minimumSystemVersion="15.0", sparkleVersion=sparkle.VERSION,
-                                signingIdentity=identity, teamID=os.environ["APPLE_TEAM_ID"],
+                                signingIdentity=state["signingIdentity"], teamID=team,
                                 notarization=dict(app=app_submission, dmg=dmg_submission,
                                                   strategy="outermost-dmg", submissionCount=1),
                                 xcode=run("xcodebuild", "-version").decode().strip(),

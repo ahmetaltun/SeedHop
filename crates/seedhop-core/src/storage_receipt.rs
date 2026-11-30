@@ -2,19 +2,147 @@ use crate::{CoreError, Result, storage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{File, OpenOptions},
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct FileIdentity {
     device: u64,
     inode: u64,
     created: Option<(u64, u32)>,
+}
+
+impl FileIdentity {
+    pub fn from_tuple((device, inode, created): (u64, u64, Option<(u64, u32)>)) -> Self {
+        Self {
+            device,
+            inode,
+            created,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnedRootRecord {
+    pub path: PathBuf,
+    pub identity: FileIdentity,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TransferOwnership {
+    #[serde(default)]
+    pub owned_root: Option<OwnedRootRecord>,
+    #[serde(default)]
+    pub files: BTreeMap<String, FileIdentity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OwnershipStore {
+    pub version: u32,
+    #[serde(default)]
+    pub transfers: BTreeMap<String, TransferOwnership>,
+}
+
+impl Default for OwnershipStore {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            transfers: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) type OpenedFileIdentity = (PathBuf, (u64, u64, Option<(u64, u32)>));
+
+impl OwnershipStore {
+    const NAME: &'static str = "storage-ownership.json";
+
+    pub fn load(state: &Path) -> Result<Self> {
+        let path = state.join(Self::NAME);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let parsed: Self = serde_json::from_slice(&bytes)
+                    .map_err(|error| CoreError::CorruptState(error.to_string()))?;
+                if parsed.version != 1 {
+                    return Err(CoreError::CorruptState(
+                        "Unsupported storage ownership record version.".into(),
+                    ));
+                }
+                Ok(parsed)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(storage::io_error(error)),
+        }
+    }
+
+    pub fn save(&self, state: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(crate::adapter::engine_error)?;
+        storage::atomic_write(&state.join(Self::NAME), &bytes)
+    }
+
+    pub fn record_root(
+        state: &Path,
+        id: &str,
+        root: PathBuf,
+        identity: FileIdentity,
+    ) -> Result<()> {
+        let mut store = Self::load(state)?;
+        store.transfers.entry(id.to_owned()).or_default().owned_root = Some(OwnedRootRecord {
+            path: root,
+            identity,
+        });
+        store.save(state)
+    }
+
+    pub fn clear_root(state: &Path, id: &str) -> Result<()> {
+        let mut store = Self::load(state)?;
+        if let Some(entry) = store.transfers.get_mut(id) {
+            entry.owned_root = None;
+            store.save(state)?;
+        }
+        Ok(())
+    }
+
+    pub fn record_opened_files(
+        state: &Path,
+        id: &str,
+        opened: &[OpenedFileIdentity],
+        preserve_existing: bool,
+    ) -> Result<()> {
+        if opened.is_empty() {
+            return Ok(());
+        }
+        let mut store = Self::load(state)?;
+        let entry = store.transfers.entry(id.to_owned()).or_default();
+        if !preserve_existing {
+            entry.files.clear();
+        }
+        for (rel, identity) in opened {
+            let key = rel.to_string_lossy().into_owned();
+            if preserve_existing && entry.files.contains_key(&key) {
+                continue;
+            }
+            entry.files.insert(key, FileIdentity::from_tuple(*identity));
+        }
+        store.save(state)
+    }
+
+    pub fn remove_transfer(state: &Path, id: &str) -> Result<()> {
+        let mut store = Self::load(state)?;
+        if store.transfers.remove(id).is_some() {
+            store.save(state)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -231,4 +359,116 @@ pub(crate) fn remove_checked(
         )));
     }
     Ok(())
+}
+
+fn open_directory_relative(parent: &File, name: &std::ffi::CStr) -> Result<Option<File>> {
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::NotFound
+            || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+        {
+            return Ok(None);
+        }
+        return Err(storage::io_error(error));
+    }
+    Ok(Some(unsafe { File::from_raw_fd(fd) }))
+}
+
+fn directory_is_empty(path: &Path) -> Result<bool> {
+    let mut entries = std::fs::read_dir(path).map_err(storage::io_error)?;
+    Ok(entries
+        .next()
+        .transpose()
+        .map_err(storage::io_error)?
+        .is_none())
+}
+
+/// Remove an empty folder only when SeedHop recorded creating it and no
+/// concurrent replacement or new file has appeared inside it.
+pub(crate) fn remove_owned_directory(root: &Path, expected: &FileIdentity, id: &str) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let (Some(parent_path), Some(name_os)) = (root.parent(), root.file_name()) else {
+        return Ok(());
+    };
+    let parent = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(parent_path)
+    {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(storage::io_error(error)),
+    };
+    let name = std::ffi::CString::new(name_os.as_bytes()).map_err(|_| {
+        CoreError::Storage("Invalid folder name during cleanup. It has been preserved.".into())
+    })?;
+    let quarantine_name = format!(".seedhop-remove-dir-{id}");
+    let quarantine = std::ffi::CString::new(quarantine_name.as_bytes())
+        .map_err(|_| CoreError::Storage("Invalid quarantine folder name during cleanup.".into()))?;
+    let quarantine_path = parent_path.join(&quarantine_name);
+
+    let active_dir =
+        if let Some(existing_quarantine) = open_directory_relative(&parent, &quarantine)? {
+            if &FileStamp::read(&existing_quarantine)?.identity != expected {
+                // Unrelated directory reusing our quarantine name; never touch it.
+                return Ok(());
+            }
+            (
+                existing_quarantine,
+                quarantine.clone(),
+                quarantine_path.clone(),
+                true,
+            )
+        } else {
+            let Some(target_dir) = open_directory_relative(&parent, &name)? else {
+                return Ok(());
+            };
+            if &FileStamp::read(&target_dir)?.identity != expected {
+                // Folder was replaced externally; preserve it untouched.
+                return Ok(());
+            }
+            if !directory_is_empty(root)? {
+                return Ok(());
+            }
+            rename_exclusive(&parent, &name, &quarantine)?;
+            crate::layout_journal::checkpoint("remove-root-quarantine");
+            let Some(reopened) = open_directory_relative(&parent, &quarantine)? else {
+                return Ok(());
+            };
+            if &FileStamp::read(&reopened)?.identity != expected {
+                return Ok(());
+            }
+            (reopened, quarantine.clone(), quarantine_path.clone(), false)
+        };
+
+    let (_dir, remove_cstr, check_path, already_quarantined) = active_dir;
+    if !directory_is_empty(&check_path)? {
+        if !already_quarantined || !root.exists() {
+            let _ = rename_exclusive(&parent, &remove_cstr, &name);
+        }
+        return Ok(());
+    }
+    let result =
+        unsafe { libc::unlinkat(parent.as_raw_fd(), remove_cstr.as_ptr(), libc::AT_REMOVEDIR) };
+    if result != 0 {
+        let error = std::io::Error::last_os_error();
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+        ) {
+            if error.kind() == std::io::ErrorKind::DirectoryNotEmpty && !root.exists() {
+                let _ = rename_exclusive(&parent, &remove_cstr, &name);
+            }
+            return Ok(());
+        }
+        return Err(storage::io_error(error));
+    }
+    parent.sync_all().map_err(storage::io_error)
 }

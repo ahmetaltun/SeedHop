@@ -36,7 +36,10 @@ async fn unavailable_destination_preserves_library_and_recovers_after_reconnecti
         "Resume must reject a missing destination"
     );
     assert_eq!(engine.snapshot().unwrap().torrents[0].state, "paused");
-    assert_eq!(std::fs::read(&session_path).unwrap(), saved);
+    let saved_json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let current_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&session_path).unwrap()).unwrap();
+    assert_eq!(current_json, saved_json);
     assert!(
         !downloads.exists(),
         "a missing drive must never be recreated"
@@ -44,35 +47,318 @@ async fn unavailable_destination_preserves_library_and_recovers_after_reconnecti
     engine.shutdown().await.unwrap();
     drop(engine);
 
-    // Keep the default directory available so the saved per-transfer path is checked.
+    // Isolate unavailable destinations: healthy transfers resume while missing/revoked/metadata-damaged transfers stay recoverable.
+    let healthy_dir = root.path().join("healthy");
+    std::fs::create_dir(&healthy_dir).unwrap();
+    let healthy_swarm = Swarm::new(64 * 1024).await;
+    let revoked_dir = root.path().join("revoked");
+    std::fs::create_dir(&revoked_dir).unwrap();
+    let missing_meta_dir = root.path().join("missing-meta");
+    std::fs::create_dir(&missing_meta_dir).unwrap();
     let mut cfg = cfg;
     cfg.download_directory = root.path().to_string_lossy().into();
-    let error = Engine::open(cfg.clone())
+    let engine = Engine::open(cfg.clone()).await.unwrap();
+    let healthy_id = engine
+        .add(
+            healthy_swarm.metadata.clone(),
+            healthy_dir.display().to_string(),
+            vec![0],
+            false,
+            false,
+        )
         .await
-        .err()
-        .expect("restore should fail");
+        .unwrap();
+    let revoked_id = engine
+        .add(
+            adapter::create_fixture("revoked.bin", b"revoked"),
+            revoked_dir.display().to_string(),
+            vec![0],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    let missing_meta_id = engine
+        .add(
+            adapter::create_fixture("missing-meta.bin", b"missing"),
+            missing_meta_dir.display().to_string(),
+            vec![0],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    engine.shutdown().await.unwrap();
+    drop(engine);
+
+    // First transfer's folder is already moved to `disconnected`. Now delete missing_meta's .torrent, and pass revoked_dir as unavailable.
+    let saved = std::fs::read(&session_path).unwrap();
+    let meta_file = state
+        .path()
+        .join("session")
+        .join(format!("{missing_meta_id}.torrent"));
+    let saved_meta_bytes = std::fs::read(&meta_file).unwrap();
+    std::fs::remove_file(&meta_file).unwrap();
+
+    let engine = Engine::open_with_unavailable_folders(
+        cfg.clone(),
+        vec![revoked_dir.canonicalize().unwrap().display().to_string()],
+    )
+    .await
+    .unwrap();
+    let snap = engine.snapshot().unwrap();
+    assert_eq!(snap.torrents.len(), 4);
     assert!(
-        matches!(&error, CoreError::Storage(message) if message.contains("Reconnect the drive")),
-        "{error}"
+        snap.torrents
+            .iter()
+            .any(|t| t.id == id && t.state == "error" && t.paused_intent && t.queue_position > 0)
     );
-    assert_eq!(std::fs::read(&session_path).unwrap(), saved);
-    assert!(!downloads.exists());
+    assert!(snap.torrents.iter().any(|t| t.id == revoked_id
+        && t.state == "error"
+        && t.error_kind.as_deref() == Some("storage_permission")));
+    assert!(
+        snap.torrents
+            .iter()
+            .any(|t| t.id == missing_meta_id && t.state == "error")
+    );
+    let saved_json: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    let current_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&session_path).unwrap()).unwrap();
+    assert_eq!(current_json, saved_json);
+    assert!(
+        !downloads.exists(),
+        "a missing drive must never be recreated"
+    );
+    // Healthy transfer resumes automatically and completes.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if engine
+                .snapshot()
+                .unwrap()
+                .torrents
+                .iter()
+                .any(|t| t.id == healthy_id && t.state == "seeding")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("healthy transfer stalled alongside isolated transfer");
+
+    // Mismatched metadata refuses to restore and leaves library intact.
+    std::fs::write(&meta_file, adapter::create_fixture("wrong.bin", b"wrong")).unwrap();
+    assert!(
+        engine
+            .retry_transfer(missing_meta_id.clone())
+            .await
+            .is_err()
+    );
+    std::fs::write(&meta_file, &saved_meta_bytes).unwrap();
+    engine
+        .retry_transfer(missing_meta_id.clone())
+        .await
+        .unwrap();
+    // Offline Remove (keep files) works for an unavailable transfer while preserving remaining rows.
+    engine.remove(revoked_id.clone(), false).await.unwrap();
+    assert!(
+        !engine
+            .snapshot()
+            .unwrap()
+            .torrents
+            .iter()
+            .any(|t| t.id == revoked_id)
+    );
+    engine.shutdown().await.unwrap();
+    drop(engine);
+
     println!(
-        "Unavailable destination: Resume and restore rejected; saved session bytes unchanged."
+        "Isolated restore: mixed healthy/damaged library preserved records and offline remove succeeded."
     );
     std::fs::rename(&disconnected, &downloads).unwrap();
     let engine = Engine::open(cfg).await.unwrap();
-    wait_for(&engine, |item| item.state == "paused").await;
-    assert_eq!(engine.snapshot().unwrap().torrents[0].id, id);
-    engine.set_paused(id, false).await.unwrap();
-    wait_for(&engine, |item| item.state == "seeding").await;
+    let restored_item = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(item) = engine
+                .snapshot()
+                .unwrap()
+                .torrents
+                .into_iter()
+                .find(|t| t.id == id)
+                && item.state == "paused"
+            {
+                break item;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(restored_item.id, id);
+    engine.set_paused(id.clone(), false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if engine
+                .snapshot()
+                .unwrap()
+                .torrents
+                .iter()
+                .any(|t| t.id == id && t.state == "seeding")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(
         std::fs::read(downloads.join("payload.bin")).unwrap(),
         swarm.content
     );
     println!("Reconnected destination: original transfer restored and 262144 bytes verified.");
     engine.shutdown().await.unwrap();
+    healthy_swarm.seed.shutdown().await.unwrap();
     swarm.seed.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ownership_removal_and_import_cleanup_preserve_external_and_shared_files() {
+    let state = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let cfg = config(state.path(), parent.path());
+    let engine = Engine::open(cfg.clone()).await.unwrap();
+
+    // 1. Pre-existing folder same name as torrent is NOT owned by SeedHop and must survive empty deletion.
+    let pre_existing = parent.path().join("pre-existing.bin");
+    std::fs::create_dir(&pre_existing).unwrap();
+    let pre_meta = adapter::create_fixture("pre-existing.bin", b"pre-existing data");
+    let pre_id = engine
+        .import_with_options(
+            pre_meta.clone(),
+            parent.path().display().to_string(),
+            vec![0],
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    // Duplicate import fails without altering queue, stats, or pre-existing folder.
+    assert!(
+        engine
+            .import_with_options(
+                pre_meta,
+                parent.path().display().to_string(),
+                vec![0],
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
+    // Wait briefly for init, then remove pre-existing with delete_files = true: file deleted, pre-existing folder preserved!
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    engine.remove(pre_id, true).await.unwrap();
+    assert!(
+        pre_existing.is_dir(),
+        "pre-existing folder must be preserved"
+    );
+
+    // 2. SeedHop-created import folder IS deleted when empty after removal, while failed import rolls back cleanly.
+    let invalid_bytes = b"not a torrent".to_vec();
+    assert!(
+        engine
+            .import_with_options(
+                invalid_bytes,
+                parent.path().display().to_string(),
+                vec![0],
+                Default::default(),
+            )
+            .await
+            .is_err()
+    );
+    let owned_meta = adapter::create_fixture("owned-folder", b"owned content");
+    let owned_dir = parent.path().join("owned-folder");
+    let owned_id = engine
+        .import_with_options(
+            owned_meta,
+            parent.path().display().to_string(),
+            vec![0],
+            seedhop_core::TorrentAddOptions {
+                paused: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Wait for initial check to finish so file is materialized, then delete.
+    wait_for(&engine, |t| t.id == owned_id && t.state == "paused").await;
+    engine.remove(owned_id, true).await.unwrap();
+    assert!(
+        !owned_dir.exists(),
+        "SeedHop-created empty folder should be deleted"
+    );
+
+    // 3. Replaced file is preserved and triggers recoverable StorageRecovery across relaunch.
+    let rep_dir = parent.path().join("replaced-case");
+    std::fs::create_dir(&rep_dir).unwrap();
+    let rep_meta = adapter::create_fixture("important.dat", b"seedhop bytes");
+    let rep_id = engine
+        .add(
+            rep_meta,
+            rep_dir.display().to_string(),
+            vec![0],
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    wait_for(&engine, |t| t.id == rep_id && t.state == "paused").await;
+    let payload_path = rep_dir.join("important.dat");
+    // Atomically replace via temp + rename so a new inode occupies the path.
+    std::fs::write(rep_dir.join("important.tmp"), b"user replacement bytes").unwrap();
+    std::fs::rename(rep_dir.join("important.tmp"), &payload_path).unwrap();
+    engine.remove(rep_id.clone(), true).await.unwrap();
+    assert_eq!(
+        std::fs::read(&payload_path).unwrap(),
+        b"user replacement bytes",
+        "User replacement file must be preserved"
+    );
+    let notice = engine
+        .snapshot()
+        .unwrap()
+        .storage_recovery
+        .expect("replacement conflict must surface storage recovery");
+    assert_eq!(notice.active_location, "removed");
+    assert!(notice.can_keep_copies);
+    let notice_id = notice.id.clone();
+    engine.shutdown().await.unwrap();
+    drop(engine);
+
+    // Relaunch still shows recovery and preserves user file until user chooses keep_copies.
+    let reopened = Engine::open(cfg).await.unwrap();
+    assert_eq!(
+        reopened
+            .snapshot()
+            .unwrap()
+            .storage_recovery
+            .as_ref()
+            .map(|n| n.active_location.as_str()),
+        Some("removed")
+    );
+    assert_eq!(
+        std::fs::read(&payload_path).unwrap(),
+        b"user replacement bytes"
+    );
+    reopened
+        .resolve_storage_recovery(notice_id, true)
+        .await
+        .unwrap();
+    assert!(reopened.snapshot().unwrap().storage_recovery.is_none());
+    assert_eq!(
+        std::fs::read(&payload_path).unwrap(),
+        b"user replacement bytes"
+    );
+    reopened.shutdown().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

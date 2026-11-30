@@ -56,7 +56,10 @@ pub fn network_interfaces() -> Result<Vec<NetworkInterface>> {
         // SAFETY: cursor and its non-null address belong to the live getifaddrs list.
         let item = unsafe { &*cursor };
         cursor = item.ifa_next;
-        if item.ifa_addr.is_null() || item.ifa_flags & libc::IFF_UP as u32 == 0 {
+        if item.ifa_addr.is_null()
+            || item.ifa_name.is_null()
+            || item.ifa_flags & libc::IFF_UP as u32 == 0
+        {
             continue;
         }
         let name = unsafe { CStr::from_ptr(item.ifa_name) }
@@ -229,9 +232,9 @@ impl Engine {
         }
         let policy: NetworkPolicy = serde_json::from_str(&json)
             .map_err(|_| CoreError::InvalidInput("Invalid network protection settings.".into()))?;
-        policy.check_available()?;
-        // Stop first, including when the subsequent save fails. Never leave direct traffic
-        // running after the user has requested protection or a different protected route.
+        policy.validate()?;
+        // Stop existing traffic before checking availability or persisting. If the
+        // selected interface disappeared or saving fails, transfers remain blocked.
         self.network_blocked.store(true, Ordering::SeqCst);
         self.session.cancellation_token().cancel();
         self.drain_inspections().await;
@@ -239,6 +242,7 @@ impl Engine {
             .stop_and_wait()
             .await
             .map_err(crate::adapter::engine_error)?;
+        policy.check_available()?;
         policy.save(root)
     }
 }

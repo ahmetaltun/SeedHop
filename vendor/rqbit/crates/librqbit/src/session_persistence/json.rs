@@ -314,7 +314,10 @@ impl SessionPersistenceStore for JsonSessionPersistenceStore {
         let removed = self.db_content.write().await.torrents.remove(&id);
         if let Some(t) = removed {
             debug!(?id, "deleted from in-memory db, flushing");
-            self.flush().await?;
+            if let Err(error) = self.flush().await {
+                self.db_content.write().await.torrents.insert(id, t);
+                return Err(error);
+            }
             for tf in [
                 self.torrent_bytes_filename(&t.info_hash),
                 self.bitv_filename(&t.info_hash),

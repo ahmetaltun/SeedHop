@@ -1,0 +1,15 @@
+name: Release tag
+run-name: ${{ github.ref_name }}
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Signal the default-branch release workflow
+        run: echo "Release tag received"

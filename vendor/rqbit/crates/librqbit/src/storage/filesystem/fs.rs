@@ -174,19 +174,35 @@ impl TorrentStorage for FilesystemStorage {
             self.pinned_root.is_none(),
             "private payload deletion is not supported"
         );
-        let path = self
-            .opened_files
-            .get(file_id)
-            .context("no such file")?
-            .path();
+        let opened = self.opened_files.get(file_id).context("no such file")?;
+        let path = opened.path();
         if path.as_os_str().is_empty() {
             return Ok(());
         }
         let filename = path.strip_prefix(&self.output_folder)?;
         #[cfg(unix)]
-        return secure_remove(&self.output_folder, filename);
+        {
+            let expected = opened.lock_read().ok().and_then(|f| {
+                use std::os::unix::fs::MetadataExt;
+                let m = f.metadata().ok()?;
+                Some((m.dev(), m.ino()))
+            });
+            return secure_remove(&self.output_folder, filename, expected);
+        }
         #[cfg(not(unix))]
         Ok(std::fs::remove_file(self.output_folder.join(filename))?)
+    }
+
+    #[cfg(unix)]
+    fn opened_file_identities(&self) -> Vec<(PathBuf, (u64, u64, Option<(u64, u32)>))> {
+        self.opened_files
+            .iter()
+            .filter_map(|opened| {
+                let (path, identity) = opened.unix_identity()?;
+                let relative = path.strip_prefix(&self.output_folder).ok()?.to_path_buf();
+                Some((relative, identity))
+            })
+            .collect()
     }
 
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
@@ -525,13 +541,20 @@ fn secure_promote(root: &Path, source: &Path, target: &Path) -> anyhow::Result<(
 }
 
 #[cfg(unix)]
-fn secure_remove(root: &Path, relative: &Path) -> anyhow::Result<()> {
+fn secure_remove(
+    root: &Path,
+    relative: &Path,
+    expected_identity: Option<(u64, u64)>,
+) -> anyhow::Result<()> {
     use nix::libc;
     use std::{
         ffi::CString,
         os::{
             fd::{AsRawFd, FromRawFd},
-            unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+            unix::{
+                ffi::OsStrExt,
+                fs::{MetadataExt, OpenOptionsExt},
+            },
         },
         path::Component,
     };
@@ -547,6 +570,28 @@ fn secure_remove(root: &Path, relative: &Path) -> anyhow::Result<()> {
         };
         let name = CString::new(name.as_bytes())?;
         if index + 1 == components.len() {
+            if let Some((expected_dev, expected_ino)) = expected_identity {
+                let fd = unsafe {
+                    libc::openat(
+                        directory.as_raw_fd(),
+                        name.as_ptr(),
+                        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                    )
+                };
+                if fd < 0 {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        return Ok(());
+                    }
+                    return Err(error.into());
+                }
+                let occupant = unsafe { std::fs::File::from_raw_fd(fd) };
+                let meta = occupant.metadata()?;
+                anyhow::ensure!(
+                    (meta.dev(), meta.ino()) == (expected_dev, expected_ino),
+                    "refusing to delete replaced file at {relative:?}"
+                );
+            }
             let result = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
             if result == 0 {
                 return Ok(());

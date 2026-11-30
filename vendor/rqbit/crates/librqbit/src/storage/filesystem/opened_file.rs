@@ -152,6 +152,26 @@ impl OpenedFile {
         }
     }
 
+    #[cfg(unix)]
+    pub fn unix_identity(&self) -> Option<(PathBuf, (u64, u64, Option<(u64, u32)>))> {
+        use std::os::unix::fs::MetadataExt;
+        let guard = self.file.read();
+        if guard.path.as_os_str().is_empty() {
+            return None;
+        }
+        let file = guard.fd.as_ref()?;
+        let metadata = file.metadata().ok()?;
+        let created = metadata
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| (d.as_secs(), d.subsec_nanos()));
+        Some((
+            guard.path.clone(),
+            (metadata.dev(), metadata.ino(), created),
+        ))
+    }
+
     pub fn path(&self) -> PathBuf {
         self.file.read().path.clone()
     }

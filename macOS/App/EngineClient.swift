@@ -1,6 +1,12 @@
 import Foundation
 import ServiceManagement
 
+struct HelperExitingError: LocalizedError {
+    let message: EngineMessage
+    let processID: Int32
+    var errorDescription: String? { message.displayText }
+}
+
 @MainActor protocol EngineTransport: AnyObject {
     var onInterruption: (() -> Void)? { get set }
     func connect(background: Bool) throws
@@ -92,7 +98,10 @@ import ServiceManagement
                 do {
                     let reply = try JSONDecoder().decode(EngineReply.self,from:response)
                     guard reply.version == SeedHopIdentity.protocolVersion else { throw UserFacingError(message:String(localized:"Restart SeedHop to finish updating its engine.",bundle:bundle,locale:locale)) }
-                    if let message = reply.errorMessage { throw message }
+                    if let message = reply.errorMessage {
+                        if let pid = reply.stoppedProcessID { throw HelperExitingError(message:message,processID:pid) }
+                        throw message
+                    }
                     if let error = reply.error { throw EngineMessage(code:"engine.failed",diagnostic:error) }
                     if reply.cancelled == true { throw CancellationError() }
                     box.succeed(reply)

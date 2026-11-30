@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   dependencies:
     runs-on: ubuntu-latest
@@ -21,8 +25,10 @@ jobs:
           persist-credentials: false
       - name: Install pinned vulnerability scanner
         run: cargo +stable install cargo-audit --version 0.22.2 --locked
-      - name: Audit the native app lockfile
-        run: cargo +stable audit --file Cargo.lock
+      - name: Audit the native app and fuzz lockfiles
+        run: |
+          cargo +stable audit --file Cargo.lock
+          cargo +stable audit --file fuzz/Cargo.lock
       - name: Export dependency inventory
         run: python3 scripts/security_inventory.py --output .build/security/dependencies.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -33,15 +39,43 @@ jobs:
 
   native-safety:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Test network, file, and settings boundaries
-        run: cargo test --locked -p seedhop-core --test network_policy --test download_safety --test settings
-      - name: Check Rust boundaries
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check Rust formatting and lints
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Run full Rust workspace tests
+        run: cargo test --locked --workspace
+      - name: Run vendored discovery and tracker tests
+        run: cargo test --manifest-path vendor/rqbit/Cargo.toml --lib --tests -p librqbit-dht -p librqbit-tracker-comms
+      - name: Run Python release and build tests
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Build native app and check localizations
+        run: |
+          python3 scripts/build.py
+          python3 scripts/verify_localizations.py --bundle .build/SeedHop.app
+      - name: Verify production standard and sandbox Swift compilation
+        run: |
+          mkdir -p .build/ci-sandbox .cache/swift
+          echo 'enum SandboxConfiguration { static let group = "TEAM000000.app.seedhop.mac" }' > .build/ci-sandbox/SandboxConfiguration.swift
+          COMMON=(-target arm64-apple-macosx15.0 -swift-version 5 -parse-as-library -module-cache-path .cache/swift -O)
+          FFI=(-I macOS/Generated -Xcc -fmodule-map-file=macOS/Generated/seedhop_ffiFFI.modulemap -L .build/SeedHop.app/Contents/Frameworks -lseedhop_ffi)
+          APP_FW=(-F .build/SeedHop.app/Contents/Frameworks -framework Sparkle -framework SwiftUI -framework AppKit -framework ServiceManagement -framework Security -framework UserNotifications)
+          swiftc "${COMMON[@]}" -D SEEDHOP_SANDBOX -typecheck -module-name SeedHopEngine macOS/Shared/*.swift macOS/Host/*.swift macOS/Generated/seedhop_ffi.swift .build/ci-sandbox/SandboxConfiguration.swift "${FFI[@]}" -framework Security
+          swiftc "${COMMON[@]}" -D SEEDHOP_SANDBOX -typecheck -module-name SeedHop macOS/Shared/*.swift macOS/App/*.swift .build/ci-sandbox/SandboxConfiguration.swift "${APP_FW[@]}"
+          swiftc "${COMMON[@]}" -typecheck -module-name SeedHopEngine macOS/Shared/*.swift macOS/Host/*.swift macOS/Generated/seedhop_ffi.swift "${FFI[@]}" -framework Security
+          swiftc "${COMMON[@]}" -typecheck -module-name SeedHop macOS/Shared/*.swift macOS/App/*.swift "${APP_FW[@]}"
+      - name: Run native smoke and layout recovery fixtures
+        run: |
+          python3 scripts/layout_recovery.py --quick
+          rm -rf .build/ci-fixture
+          cargo run --locked -p seedhop-core --bin seedhop-lab -- fixture .build/ci-fixture
+          .build/SeedHop.app/Contents/MacOS/SeedHop --verify-engine .build/ci-fixture
+          .build/SeedHop.app/Contents/MacOS/SeedHop --verify-ux
 
   parser-fuzzing:
     runs-on: ubuntu-latest

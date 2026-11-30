@@ -494,7 +494,7 @@ impl TorrentStateLive {
             incoming: true,
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::default()),
-            reply_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            reply_slots: Arc::new(tokio::sync::Semaphore::new(64)),
             state: self.clone(),
             tx,
             counters,
@@ -571,7 +571,7 @@ impl TorrentStateLive {
             incoming: false,
             on_bitfield_notify: Default::default(),
             flow_control: Mutex::new(PeerFlowControl::default()),
-            reply_slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            reply_slots: Arc::new(tokio::sync::Semaphore::new(64)),
             state: state.clone(),
             tx,
             counters,
@@ -820,10 +820,13 @@ impl TorrentStateLive {
     }
 
     pub async fn wait_until_completed(&self) {
+        let notified = self.finished_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.is_finished() {
             return;
         }
-        self.finished_notify.notified().await;
+        notified.await;
     }
 
     pub fn pause(&self) -> anyhow::Result<TorrentStatePaused> {
@@ -1006,22 +1009,29 @@ impl TorrentStateLive {
                 connected.clear();
                 dropped.clear();
 
-                connected.extend(
-                    live_peers
-                        .difference(&peer_view_of_live_peers)
-                        .filter(|addr| {
-                            self.peers
-                                .with_peer(**addr, |p| p.outgoing_info_hash == Some(wire_hash))
-                                .unwrap_or(false)
-                        })
-                        .take(MAX_SENT_PEERS)
-                        .copied(),
-                );
+                let candidates: Vec<SocketAddr> = live_peers
+                    .difference(&peer_view_of_live_peers)
+                    .copied()
+                    .collect();
                 dropped.extend(
                     peer_view_of_live_peers
                         .difference(&live_peers)
                         .take(MAX_SENT_PEERS)
                         .copied(),
+                );
+                // Drop live_outgoing_peers before touching peers.states to avoid
+                // AB-BA lock inversion with Peer::set_state.
+                drop(live_peers);
+
+                connected.extend(
+                    candidates
+                        .into_iter()
+                        .filter(|addr| {
+                            self.peers
+                                .with_peer(*addr, |p| p.outgoing_info_hash == Some(wire_hash))
+                                .unwrap_or(false)
+                        })
+                        .take(MAX_SENT_PEERS),
                 );
             }
 
@@ -1158,36 +1168,61 @@ impl PeerConnectionHandler for &'_ PeerHandler {
 
         match message {
             Message::HashRequest(request) => {
-                let permit = self.reply_slots.clone().acquire_owned().await?;
-                let hashes = self
-                    .state
-                    .shared
-                    .spawner
-                    .block_in_place_with_semaphore(|| {
-                        self.state.file_ops().serve_hashes(&request, |piece| {
-                            self.state
-                                .lock_read("hash availability")
-                                .get_chunks()
-                                .is_ok_and(|chunks| chunks.is_piece_have(piece))
-                        })
-                    })
-                    .await;
-                let response = match hashes {
-                    Ok(hashes) => Message::Hashes { request, hashes },
-                    Err(_) => Message::HashReject(request),
+                let Ok(permit) = self.reply_slots.clone().try_acquire_owned() else {
+                    self.tx
+                        .send(WriterRequest::Message(Message::HashReject(request)))
+                        .map_err(|_| anyhow::anyhow!("peer writer closed"))?;
+                    return Ok(());
                 };
-                let charged_bytes = match &response {
-                    Message::Hashes { hashes, .. } => hashes.len() as u32 * 32,
-                    _ => 53,
-                };
-                let amount = NonZeroU32::new(charged_bytes).context("empty hash response")?;
-                self.state.ratelimits.prepare_for_upload(amount).await?;
+                let state = self.state.clone();
+                let tx = self.tx.clone();
+                let cancel_token = self.cancel_token.clone();
+                let task = spawn_with_cancel(
+                    debug_span!(parent: state.shared.span.clone(), "serve_hash_request", peer = ?self.addr),
+                    format!(
+                        "[{}][addr={}]serve_hash_request",
+                        state.shared.id, self.addr
+                    ),
+                    cancel_token,
+                    async move {
+                        let hashes = state
+                            .shared
+                            .spawner
+                            .block_in_place_with_semaphore(|| {
+                                state.file_ops().serve_hashes(&request, |piece| {
+                                    state
+                                        .lock_read("hash availability")
+                                        .get_chunks()
+                                        .is_ok_and(|chunks| chunks.is_piece_have(piece))
+                                })
+                            })
+                            .await;
+                        let response = match hashes {
+                            Ok(hashes) => Message::Hashes { request, hashes },
+                            Err(_) => Message::HashReject(request),
+                        };
+                        let charged_bytes = match &response {
+                            Message::Hashes { hashes, .. } => hashes.len() as u32 * 32,
+                            _ => 53,
+                        };
+                        let Some(amount) = NonZeroU32::new(charged_bytes) else {
+                            return Ok::<(), anyhow::Error>(());
+                        };
+                        if state.ratelimits.prepare_for_upload(amount).await.is_err() {
+                            return Ok(());
+                        }
+                        if let Some(session) = state.shared.session.upgrade()
+                            && session.ratelimits.prepare_for_upload(amount).await.is_err()
+                        {
+                            return Ok(());
+                        }
+                        let _ = tx.send(WriterRequest::BoundedMessage(response, permit));
+                        Ok(())
+                    },
+                );
                 if let Some(session) = self.state.shared.session.upgrade() {
-                    session.ratelimits.prepare_for_upload(amount).await?;
+                    session.track_task(task);
                 }
-                self.tx
-                    .send(WriterRequest::BoundedMessage(response, permit))
-                    .map_err(|_| anyhow::anyhow!("peer writer closed"))?;
             }
             Message::Request(request) => {
                 self.on_download_request(request)
@@ -1427,6 +1462,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
         &self,
         handshake: &mut ExtendedHandshake<ByteBuf>,
     ) -> anyhow::Result<()> {
+        handshake.reqq = Some(64);
         if self.state.metadata.info.info().private {
             handshake.m.ut_pex = None;
             handshake.m.ut_metadata = None;
@@ -1745,7 +1781,16 @@ impl PeerHandler {
     }
 
     async fn on_download_request(&self, request: Request) -> anyhow::Result<()> {
-        let permit = self.reply_slots.clone().acquire_owned().await?;
+        let Ok(permit) = self.reply_slots.clone().try_acquire_owned() else {
+            if self.is_v2() {
+                trace!(?request, "reply slots full, rejecting upload request");
+                self.tx
+                    .send(WriterRequest::Message(Message::Reject(request)))?;
+            } else {
+                trace!(?request, "reply slots full, dropping upload request");
+            }
+            return Ok(());
+        };
         match self.upload_request_chunk(request) {
             Ok(chunk) => {
                 self.state
@@ -1952,9 +1997,11 @@ impl PeerHandler {
 
     async fn wait_for_any_notify(&self, notify: &Notify, check: impl Fn() -> bool) {
         loop {
-            // To remove possibility of races, we first grab a token, then check
-            // if we need it, and only if so, await.
+            // To remove possibility of races, we first grab a token and enable it,
+            // then check if we need it, and only if so, await.
             let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if check() {
                 return;
             }
@@ -1978,6 +2025,8 @@ impl PeerHandler {
                 return;
             };
             let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if self.can_send_request() {
                 return;
             }
@@ -2427,7 +2476,20 @@ impl PeerHandler {
             {
                 return state.on_fatal_error(checked.unwrap_err());
             }
-            match checked.with_context(|| format!("error checking piece={index}"))? {
+            let checked = match checked {
+                Ok(checked) => checked,
+                Err(error) => {
+                    {
+                        let mut g = state.lock_write("mark_piece_check_error");
+                        if let Ok(pieces) = g.get_pieces_mut() {
+                            pieces.mark_piece_hash_failed(chunk_info.piece_index);
+                        }
+                    }
+                    state.new_pieces_notify.notify_waiters();
+                    return Err(error).with_context(|| format!("error checking piece={index}"));
+                }
+            };
+            match checked {
                 true => {
                     {
                         let mut g = state.lock_write("mark_piece_downloaded");

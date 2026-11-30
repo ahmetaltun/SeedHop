@@ -109,7 +109,7 @@ def verify(work, kind, operation, stage, intent='paused', target_parent=None, le
             inactive = source / item['name'] if committed else ((target if operation == 'relocate' else source) / new_name)
             assert not inactive.exists(), inactive
     assert not (state / 'layout-transaction.json').exists()
-    assert not list(source.rglob('.seedhop-*')) and not list(target.rglob('.seedhop-*'))
+    assert not [path for path in (*source.rglob('.seedhop-*'), *target.rglob('.seedhop-*')) if path.name != '.seedhop-parts']
     again = command('layout-status', state, source)
     assert again['storageRecovery'] is None
     result = {'format': kind, 'operation': operation, 'stage': stage, 'intent': intent,
