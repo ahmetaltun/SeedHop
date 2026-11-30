@@ -115,7 +115,8 @@ jobs:
             .cache/sparkle
           key: ${{ steps.build-cache.outputs.cache-primary-key }}
       - name: Install pinned DMG dependencies
-        run: python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmg.txt
+        run: |
+          python3 -m pip install --require-hashes --only-binary=:all: -r scripts/requirements-dmg.txt
       - name: Create, sign, notarize, and verify DMG
         timeout-minutes: 65
         env:
